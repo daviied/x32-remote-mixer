@@ -1,0 +1,5 @@
+/target
+*.swp
+.env
+*.local.toml
+/captures/private/
