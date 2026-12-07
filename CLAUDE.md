@@ -29,6 +29,8 @@ Full spec: [docs/SPEC.md](docs/SPEC.md). This file holds the working rules and t
 | Parameter model | X32 model. Site engine state is the source of truth |
 | Site I/O profile | Selectable: **40 in / 16 out (default)**, 32 in / 8 out, 32 in / 2 out (fallback if the Pi 5 cannot run 40/16) |
 | Solo output | Dedicated stereo Dante output pair for the solo bus (X32 monitor level/dim apply), added on top of each profile: 40/16+2, 32/8+2, 32/2+2. Solo L/R is also a source in the output routing map |
+| USB audio (site) | `audio.backend`: `dante`, `usb` (any ALSA device: console X-USB, USB interface) or `dante_usb` (both at once). Normal use is one at a time. Both at once only if it does not harm DSP performance: resampling runs on its own core, measure with `bench`. `audio.clock` = `dante` (default) or `usb` picks the master; the other side is resampled by the dc-core drift loop. Input patch and output routing name the device (Dante or USB) per channel. Lands in Phase 5 |
+| Link transport | `link.transport` = `wireguard` (default, over the VPN) or `lan` (same-LAN testing, no VPN). `lan` refuses a non-private peer or bind address (RFC 1918, link-local, ULA, loopback) so it is never used across the internet. Same protocol and HMAC in both. Lands in Phase 6 |
 | Remote X32 | X32 Compact (16 + 1 motor faders, X-USB card) |
 | VPN | Plain WireGuard. Server is at the user's house (already set up). Site and remote are both WireGuard clients. Open no ports |
 | Dante I/O | `dc-core` from `daviied/dante-card`, pinned to a commit. Merge the useful parts of `X-PI` and `Inferno_VSC` (both private, GPL-3.0) into dc-core first, as separate commits in dante-card. x32rm depends on dc-core only |

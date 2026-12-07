@@ -5,7 +5,7 @@ A software mixer that copies the Behringer X32 DSP. One binary, `x32rm`, has two
 - **site**: a Raspberry Pi 5 at the church. It receives Dante audio, mixes it like an X32 and sends the livestream mix back to Dante.
 - **remote**: a Pi 4 or an x86 Linux VM next to a real X32 Compact. The X32 is only the control surface.
 
-Control data and monitor streams go between the roles over WireGuard. The mix audio stays at the site.
+Control data and monitor streams go between the roles over WireGuard (or directly on one LAN, for tests). The mix audio stays at the site. Site audio comes from Dante, USB (console X-USB card or a USB interface), or both at once.
 
 - Spec: [docs/SPEC.md](docs/SPEC.md). Decisions: [CLAUDE.md](CLAUDE.md).
 - License: GPL-3.0-or-later.
@@ -73,7 +73,9 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | Key | Default | Notes |
 |---|---|---|
 | `role` | `site` | `site` or `remote` |
-| `audio.backend` | `sim` | `sim`, `dante` (Phase 5), `alsa` (Phase 5) |
+| `audio.backend` | `sim` | `sim`; Phase 5: `dante`, `usb` (any ALSA device: console X-USB, USB interface), `dante_usb` (both at once) |
+| `audio.clock` | `dante` | Clock master for `dante_usb`: `dante` or `usb`. The other side is resampled. |
+| `audio.usb.device`, `.inputs`, `.outputs` | `hw:XUSB`, 32, 32 | USB device (`port:1-1` picks by USB port) |
 | `audio.sample_rate` | `48000` | `44100`, `48000`, `96000` |
 | `audio.block_size` | `0` | 0 = 64 at 44.1/48 kHz, 128 at 96 kHz |
 | `audio.io_profile` | `40x16` | see above |
@@ -81,6 +83,7 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | `audio.sim.source` | `tones` | `tones`, `pink`, `silence`, `file` (`audio.sim.file` = WAV) |
 | `web.bind` | `["127.0.0.1:8080"]` | LAN/VPN addresses only. Never a public interface. |
 | `web.password` | empty | Prefer the `X32RM_WEB_PASSWORD` environment variable. At least 8 characters. |
+| `link.transport` | `wireguard` | `wireguard` (normal) or `lan`: site and remote on one LAN, no VPN, for tests. `lan` accepts only private peer addresses. |
 | `link.peer`, `link.psk` | empty | Phase 6. Prefer `X32RM_LINK_PSK` for the key. |
 
 Secrets never go in the repo. On a Pi, put them in `/etc/x32rm/x32rm.env` (mode 0600). See [system/x32rm.env.example](system/x32rm.env.example).

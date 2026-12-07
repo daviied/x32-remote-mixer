@@ -138,8 +138,11 @@ fn start_audio(cfg: &Config) -> anyhow::Result<(Box<dyn RunningStream>, engine::
     };
     let backend: Box<dyn AudioBackend> = match a.backend {
         Backend::Sim => Box::new(audio::sim::SimBackend { sim: a.sim.clone() }),
-        Backend::Dante | Backend::Alsa => {
-            anyhow::bail!("backend {:?} comes in Phase 5; use \"sim\"", a.backend)
+        Backend::Dante | Backend::Usb | Backend::DanteUsb => {
+            anyhow::bail!(
+                "backend \"{}\" comes in Phase 5; use \"sim\"",
+                a.backend.as_str()
+            )
         }
     };
     // Phase 3 connects the control side to the OSC server.
@@ -149,7 +152,7 @@ fn start_audio(cfg: &Config) -> anyhow::Result<(Box<dyn RunningStream>, engine::
         .context("start audio")?;
     log::info!(
         "audio: {} {} Hz, block {}, {} in / {} out (outputs {}-{} = solo L/R)",
-        backend_name(a.backend),
+        a.backend.as_str(),
         a.sample_rate,
         a.block(),
         sc.inputs,
@@ -158,14 +161,6 @@ fn start_audio(cfg: &Config) -> anyhow::Result<(Box<dyn RunningStream>, engine::
         sc.outputs
     );
     Ok((s, control))
-}
-
-fn backend_name(b: Backend) -> &'static str {
-    match b {
-        Backend::Sim => "sim",
-        Backend::Dante => "dante",
-        Backend::Alsa => "alsa",
-    }
 }
 
 fn run(cfg: Config) -> anyhow::Result<()> {

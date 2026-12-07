@@ -1,6 +1,6 @@
 //! Config file (TOML). Secrets may come from the environment instead of the file.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -29,13 +29,51 @@ impl Role {
     }
 }
 
+/// Site audio I/O.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Backend {
+    /// Test tones or files, no hardware.
     #[default]
     Sim,
+    /// Dante through dc-core/Inferno.
     Dante,
-    Alsa,
+    /// One ALSA device: console X-USB card or a USB interface.
+    #[serde(alias = "alsa")]
+    Usb,
+    /// Dante and USB at the same time. `audio.clock` picks the master.
+    DanteUsb,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Sim => "sim",
+            Backend::Dante => "dante",
+            Backend::Usb => "usb",
+            Backend::DanteUsb => "dante_usb",
+        }
+    }
+}
+
+/// Clock master when Dante and USB run together. The other side is resampled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockSource {
+    #[default]
+    Dante,
+    Usb,
+}
+
+/// How the site and remote reach each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// Over the WireGuard VPN (normal use).
+    #[default]
+    Wireguard,
+    /// Direct on one LAN, no VPN. For testing. Private addresses only.
+    Lan,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +100,11 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
+    /// "sim", "dante", "usb" or "dante_usb".
     pub backend: Backend,
+    /// Clock master for "dante_usb": "dante" (default) or "usb".
+    pub clock: ClockSource,
+    pub usb: UsbConfig,
     /// 44100, 48000 or 96000.
     pub sample_rate: u32,
     /// 0 = default for the rate (64 at 44.1/48 kHz, 128 at 96 kHz).
@@ -79,10 +121,32 @@ pub struct ControlConfig {
     pub mode: ControlMode,
 }
 
+/// USB (ALSA) audio device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsbConfig {
+    /// ALSA device name, for example "hw:XUSB", or "port:1-1" for a USB port.
+    pub device: String,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+
+impl Default for UsbConfig {
+    fn default() -> Self {
+        Self {
+            device: "hw:XUSB".into(),
+            inputs: 32,
+            outputs: 32,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LinkConfig {
-    /// Peer address on the WireGuard network, for example "10.8.0.3:7400".
+    /// "wireguard" (default) or "lan" (same-LAN testing, no VPN).
+    pub transport: Transport,
+    /// Peer address, for example "10.8.0.3:7400". With "lan": an IP literal on a private network.
     pub peer: String,
     /// Pre-shared key. Better: set X32RM_LINK_PSK.
     pub psk: String,
@@ -118,6 +182,8 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             backend: Backend::Sim,
+            clock: ClockSource::Dante,
+            usb: UsbConfig::default(),
             sample_rate: 48_000,
             block_size: 0,
             io_profile: IoProfile::default(),
@@ -142,6 +208,28 @@ impl AudioConfig {
             audio::default_block_size(self.sample_rate)
         } else {
             self.block_size
+        }
+    }
+
+    /// The device that clocks the DSP. `None` for sim (its own clock).
+    pub fn clock_master(&self) -> Option<ClockSource> {
+        match self.backend {
+            Backend::Sim => None,
+            Backend::Dante => Some(ClockSource::Dante),
+            Backend::Usb => Some(ClockSource::Usb),
+            Backend::DanteUsb => Some(self.clock),
+        }
+    }
+}
+
+/// Private, link-local, loopback or unique-local address: never routed on the internet.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => {
+            v.is_loopback()
+                || (v.segments()[0] & 0xfe00) == 0xfc00
+                || (v.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -207,6 +295,31 @@ impl Config {
             (0..=99).contains(&a.rt.priority),
             "audio.rt.priority must be 0..=99"
         );
+        anyhow::ensure!(
+            !(a.backend == Backend::Dante && a.clock == ClockSource::Usb),
+            "audio.clock = \"usb\" needs audio.backend = \"usb\" or \"dante_usb\""
+        );
+        if matches!(a.backend, Backend::Usb | Backend::DanteUsb) {
+            let u = &a.usb;
+            anyhow::ensure!(!u.device.is_empty(), "audio.usb.device is empty");
+            anyhow::ensure!(
+                (1..=64).contains(&u.inputs) && (1..=64).contains(&u.outputs),
+                "audio.usb.inputs and audio.usb.outputs must be 1..=64"
+            );
+        }
+        if self.link.transport == Transport::Lan && !self.link.peer.is_empty() {
+            let peer: SocketAddr = self.link.peer.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "link.transport = \"lan\" needs link.peer as IP:port (got {:?})",
+                    self.link.peer
+                )
+            })?;
+            anyhow::ensure!(
+                is_private(peer.ip()),
+                "link.transport = \"lan\" is for one LAN only; {} is not a private address",
+                peer.ip()
+            );
+        }
         Ok(())
     }
 
@@ -217,7 +330,8 @@ impl Config {
             "# x32rm config. Secrets: prefer {ENV_WEB_PASSWORD} and {ENV_LINK_PSK} in the environment\n\
              # (systemd: /etc/x32rm/x32rm.env) over the password/psk keys below.\n\
              # audio.io_profile: \"40x16\" | \"32x8\" | \"32x2\" (+2 solo outputs each)\n\
-             # audio.backend: \"sim\" | \"dante\" | \"alsa\"; control.mode: \"x32\" | \"sq\" | \"off\"\n\n{body}"
+             # audio.backend: \"sim\" | \"dante\" | \"usb\" | \"dante_usb\"; audio.clock: \"dante\" | \"usb\"\n\
+             # control.mode: \"x32\" | \"sq\" | \"off\"; link.transport: \"wireguard\" | \"lan\" (same-LAN tests)\n\n{body}"
         )
     }
 }
@@ -249,6 +363,44 @@ mod tests {
         assert!(Config::parse("[audio]\nsample_rate = 32000").is_err());
         assert!(Config::parse("[audio]\nblock_size = 100").is_err());
         assert!(Config::parse("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn usb_backends_and_clock() {
+        let c = Config::parse("[audio]\nbackend = \"alsa\"").unwrap();
+        assert_eq!(c.audio.backend, Backend::Usb);
+        assert_eq!(c.audio.clock_master(), Some(ClockSource::Usb));
+        let c = Config::parse(
+            "[audio]\nbackend = \"dante_usb\"\nclock = \"usb\"\n[audio.usb]\ndevice = \"port:1-1\"",
+        )
+        .unwrap();
+        assert_eq!(c.audio.clock_master(), Some(ClockSource::Usb));
+        assert_eq!(c.audio.usb.inputs, 32);
+        assert!(Config::parse("[audio]\nbackend = \"dante\"\nclock = \"usb\"").is_err());
+        assert!(Config::parse("[audio]\nbackend = \"usb\"\n[audio.usb]\ninputs = 0").is_err());
+    }
+
+    #[test]
+    fn lan_transport_needs_private_peer() {
+        for ok in [
+            "192.168.1.20:7400",
+            "10.0.0.5:7400",
+            "[fd00::5]:7400",
+            "127.0.0.1:7400",
+        ] {
+            assert!(
+                Config::parse(&format!("[link]\ntransport = \"lan\"\npeer = \"{ok}\"")).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in ["8.8.8.8:7400", "example.com:7400", "[2001:db8::1]:7400"] {
+            assert!(
+                Config::parse(&format!("[link]\ntransport = \"lan\"\npeer = \"{bad}\"")).is_err(),
+                "{bad}"
+            );
+        }
+        // WireGuard mode accepts host names (checked in Phase 6).
+        assert!(Config::parse("[link]\npeer = \"pi.home:7400\"").is_ok());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::Instant;
 use audio::StreamStats;
 use serde_json::{json, Value};
 
-use crate::config::{Config, ControlMode};
+use crate::config::{Backend, ClockSource, Config, ControlMode, Transport};
 
 pub struct Status {
     pub started: Instant,
@@ -28,7 +28,13 @@ impl web::StatusSource for Status {
         let audio = if site {
             let s = self.stream.as_deref();
             json!({
-                "backend": format!("{:?}", a.backend).to_lowercase(),
+                "backend": a.backend.as_str(),
+                "clock": match a.clock_master() {
+                    None => "sim",
+                    Some(ClockSource::Dante) => "dante",
+                    Some(ClockSource::Usb) => "usb",
+                },
+                "usb_device": matches!(a.backend, Backend::Usb | Backend::DanteUsb).then_some(&a.usb.device),
                 "running": s.is_some_and(|s| s.running.load(Relaxed)),
                 "error": self.audio_error,
                 "sample_rate": a.sample_rate,
@@ -50,6 +56,7 @@ impl web::StatusSource for Status {
             "audio": audio,
             "link": {
                 "state": "down",
+                "transport": match self.cfg.link.transport { Transport::Wireguard => "wireguard", Transport::Lan => "lan" },
                 "peer": if self.cfg.link.peer.is_empty() { None } else { Some(&self.cfg.link.peer) },
                 "rtt_ms": null, "loss_pct": null, "bitrate_kbps": null, "bandwidth_mode": null,
             },
