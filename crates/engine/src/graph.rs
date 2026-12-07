@@ -1,57 +1,156 @@
-//! The audio graph. All buffers are allocated in `Graph::new`; `process` does not allocate.
+//! The audio graph: input strips (split in banks across worker threads), 16 buses, 6 matrices,
+//! main LR, mono, solo/monitor, oscillator and the output routing map.
+//!
+//! All buffers are allocated in `Graph::new`; `process` does not allocate, lock or log.
+//!
+//! Threads: bank 0 runs on the audio thread. Banks 1.. run on worker threads that wait on an
+//! atomic block counter (spin, then short sleeps when the stream stops). The audio thread
+//! applies parameters only while the workers are idle, so a strip has one owner at a time.
 
-use audio::{AudioBuf, AudioBufMut, AudioProcess};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use audio::{AudioBuf, AudioBufMut, AudioProcess, RtConfig};
+use dsp::delay::{OscType, Oscillator};
+use dsp::dynamics::{DynSet, GateSet};
+use dsp::eq::{BandSet, HpSlope};
 use dsp::gain::pan_constant_power;
 use dsp::Smoother;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::io::{IoProfile, Source};
+use crate::strip::{
+    apply_gain, mix_into, peak, Accum, InputStrip, KeyFilt, OutStrip, Tap, MTX, RAMP_MS,
+};
 use crate::{BUSES, MAX_INPUTS, MAX_OUTPUTS};
 
-const RAMP_MS: f32 = 10.0;
-const PARAM_QUEUE: usize = 4096;
+const PARAM_QUEUE: usize = 8192;
 const METER_QUEUE: usize = 64;
 /// Meter frames per second.
 const METER_HZ: u32 = 30;
+pub const MATRICES: usize = MTX;
 
-/// Parameter change, sent from control threads to the audio thread. Indexes are 0-based.
+/// A strip address in the engine. Indexes are 0-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strip {
+    Input(u8),
+    Bus(u8),
+    Mtx(u8),
+    MainSt,
+    MainM,
+}
+
+/// Monitor source when nothing is soloed (`/config/solo/source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MonSource {
+    Off,
+    #[default]
+    Lr,
+    /// LR + mono/center.
+    LrC,
+    /// Bus pair, 0-based first bus (AUX56 = 4, AUX78 = 6).
+    Bus(u8),
+}
+
+/// Parameter change, sent from control threads to the audio thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Param {
-    /// Linear gain (fader x trim).
-    Fader {
+    /// Trim and polarity, linear (negative = inverted).
+    Trim {
         ch: u8,
         gain: f32,
     },
-    Mute {
+    Delay {
         ch: u8,
         on: bool,
+        ms: f32,
     },
-    /// -1 (left) ..= +1 (right).
-    Pan {
+    Hpf {
         ch: u8,
+        on: bool,
+        slope: HpSlope,
+        f: f32,
+    },
+    /// `key`: 0 = self, else engine input index + 1.
+    Gate {
+        ch: u8,
+        set: GateSet,
+        key: u8,
+        kf: KeyFilt,
+    },
+    Dyn {
+        strip: Strip,
+        set: DynSet,
+        pre_eq: bool,
+        key: u8,
+        kf: KeyFilt,
+    },
+    EqOn {
+        strip: Strip,
+        on: bool,
+    },
+    EqBand {
+        strip: Strip,
+        band: u8,
+        set: BandSet,
+    },
+    /// Linear fader gain (DCA included).
+    Fader {
+        strip: Strip,
+        gain: f32,
+    },
+    Mute {
+        strip: Strip,
+        on: bool,
+    },
+    /// -1 ..= +1. Pan for inputs and buses, balance for main LR.
+    Pan {
+        strip: Strip,
         pan: f32,
     },
-    /// Post-fader send level, linear.
+    LrOn {
+        strip: Strip,
+        on: bool,
+    },
+    MonoLevel {
+        strip: Strip,
+        gain: f32,
+    },
+    /// Input to bus send, linear gain (linked-bus pan folded in by the binder).
     Send {
         ch: u8,
         bus: u8,
         gain: f32,
+        tap: Tap,
     },
-    LrOn {
-        ch: u8,
-        on: bool,
-    },
-    MonoLevel {
-        ch: u8,
-        gain: f32,
+    /// Bus or main to matrix. `l`/`r` = gains from the source's left/right side.
+    MtxSend {
+        src: Strip,
+        mtx: u8,
+        l: f32,
+        r: f32,
+        tap: Tap,
     },
     Solo {
-        ch: u8,
+        strip: Strip,
         on: bool,
+        afl: bool,
     },
-    /// Monitor (solo output) level, linear.
-    MonitorLevel {
+    /// Monitor (solo output) level, linear, and source when nothing is soloed.
+    Monitor {
         gain: f32,
+        source: MonSource,
+    },
+    /// Oscillator. `dest`: X32 index (0-15 bus, 16 L, 17 R, 18 L+R, 19 M/C, 20-25 matrix).
+    Osc {
+        on: bool,
+        kind: OscType,
+        f: f32,
+        gain: f32,
+        dest: u8,
     },
     Route {
         out: u8,
@@ -59,25 +158,40 @@ pub enum Param {
     },
 }
 
-/// Peak levels (linear) since the last frame.
+/// Peak levels (linear) and gain reduction (dB) since the last frame.
 #[derive(Clone, Copy, Debug)]
 pub struct MeterFrame {
+    /// After trim.
     pub inputs: [f32; MAX_INPUTS],
+    pub gate_gr: [f32; MAX_INPUTS],
+    pub dyn_gr: [f32; MAX_INPUTS],
     pub outputs: [f32; MAX_OUTPUTS],
+    /// Post-fader.
     pub buses: [f32; BUSES],
-    /// Main L, R.
+    pub bus_gr: [f32; BUSES],
+    pub mtx: [f32; MATRICES],
+    /// Main L, R (post-fader).
     pub main: [f32; 2],
     pub mono: f32,
+    pub main_gr: f32,
+    /// Monitor (solo) L, R.
+    pub solo: [f32; 2],
 }
 
 impl Default for MeterFrame {
     fn default() -> Self {
         Self {
             inputs: [0.0; MAX_INPUTS],
+            gate_gr: [0.0; MAX_INPUTS],
+            dyn_gr: [0.0; MAX_INPUTS],
             outputs: [0.0; MAX_OUTPUTS],
             buses: [0.0; BUSES],
+            bus_gr: [0.0; BUSES],
+            mtx: [0.0; MATRICES],
             main: [0.0; 2],
             mono: 0.0,
+            main_gr: 0.0,
+            solo: [0.0; 2],
         }
     }
 }
@@ -88,78 +202,235 @@ pub struct Control {
     pub meters: Consumer<MeterFrame>,
 }
 
-struct Channel {
-    fader: Smoother,
-    fader_db_gain: f32,
-    mute: bool,
-    pan_l: Smoother,
-    pan_r: Smoother,
-    lr_on: bool,
-    mono: Smoother,
-    sends: [Smoother; BUSES],
-    solo: bool,
+/// Worker threads for the input strips (`[audio.workers]`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Workers {
+    /// Extra threads (0 = everything on the audio thread).
+    pub threads: usize,
+    /// Cores to pin the workers to, in order.
+    pub cores: Vec<usize>,
+    /// SCHED_FIFO priority of the workers (0 = normal).
+    pub priority: i32,
+}
+
+struct Bank {
+    first: usize,
+    strips: Vec<InputStrip>,
+    acc: Accum,
+    zeros: Vec<f32>,
+}
+
+impl Bank {
+    fn run(&mut self, input: &AudioBuf<'_>) {
+        self.acc.clear();
+        let n = input.channels();
+        let inputs = |i: usize| (i < n).then(|| input.channel(i));
+        for (j, s) in self.strips.iter_mut().enumerate() {
+            let ch = self.first + j;
+            let x = if ch < n {
+                input.channel(ch)
+            } else {
+                &self.zeros[..]
+            };
+            s.process(x, &inputs, &mut self.acc);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    ptr: *const f32,
+    len: usize,
+    channels: usize,
+    frames: usize,
+}
+
+struct Shared {
+    banks: Vec<UnsafeCell<Bank>>,
+    job: UnsafeCell<Job>,
+    gen: AtomicU64,
+    done: Vec<AtomicU64>,
+    stop: AtomicBool,
+}
+
+// SAFETY: each bank is used by one thread at a time. Bank k > 0 is written only by worker k
+// between `gen` (Release by the audio thread) and `done[k]` (Release by the worker); the audio
+// thread touches it only when `done[k] == gen`. `job` is written before `gen` is bumped.
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+
+impl Shared {
+    /// SAFETY: caller owns bank `k` (see above).
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn bank(&self, k: usize) -> &mut Bank {
+        &mut *self.banks[k].get()
+    }
+}
+
+fn worker(sh: Arc<Shared>, k: usize, rt: RtConfig) {
+    for w in audio::rt::setup_audio_thread(&rt) {
+        log::warn!("dsp worker {k}: {w}");
+    }
+    // Start from 0, not the current value: the first block may come before this thread runs.
+    let mut last = 0;
+    let mut idle = Instant::now();
+    loop {
+        let g = sh.gen.load(Ordering::Acquire);
+        if g != last {
+            last = g;
+            // SAFETY: job written before gen (Release/Acquire); bank k owned until done[k].
+            unsafe {
+                let j = *sh.job.get();
+                let x = std::slice::from_raw_parts(j.ptr, j.len);
+                sh.bank(k).run(&AudioBuf::new(x, j.channels, j.frames));
+            }
+            sh.done[k].store(g, Ordering::Release);
+            idle = Instant::now();
+            continue;
+        }
+        if sh.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if idle.elapsed() > Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_micros(250));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 pub struct Graph {
     profile: IoProfile,
+    fs: u32,
     block: usize,
-    ch: Vec<Channel>,
-    /// Post-fader channel signal (one block, reused per channel).
-    post: Vec<f32>,
-    bus: Vec<f32>,
-    main: Vec<f32>,
-    mono: Vec<f32>,
-    solo: Vec<f32>,
+    sh: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+    /// Engine input index -> (bank, index in bank).
+    map: Vec<(u8, u8)>,
+    acc: Accum,
+    bus: Vec<OutStrip>,
+    mtx: Vec<OutStrip>,
+    main_st: OutStrip,
+    main_m: OutStrip,
+    mtx_sum: Vec<f32>,
     monitor: Smoother,
+    mon_src: MonSource,
+    mon: Vec<f32>,
+    osc: Oscillator,
+    osc_on: bool,
+    osc_gain: Smoother,
+    osc_dest: u8,
+    osc_buf: Vec<f32>,
     routing: Vec<Source>,
     params: Consumer<Param>,
     meters: Producer<MeterFrame>,
     meter: MeterFrame,
     meter_blocks: u32,
     meter_count: u32,
+    /// Blocks where a worker was late (more than 4 block periods).
+    pub late: u64,
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        self.sh.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Graph {
     pub fn new(profile: IoProfile, sample_rate: u32, block: usize) -> (Self, Control) {
+        Self::with_workers(profile, sample_rate, block, &Workers::default())
+    }
+
+    pub fn with_workers(profile: IoProfile, fs: u32, block: usize, w: &Workers) -> (Self, Control) {
         let (ptx, prx) = RingBuffer::new(PARAM_QUEUE);
-        let (mtx, mrx) = RingBuffer::new(METER_QUEUE);
-        let sm = |v| Smoother::new(v, sample_rate, RAMP_MS);
-        let (l, r) = pan_constant_power(0.0);
-        let ch = (0..profile.inputs())
-            .map(|_| Channel {
-                fader: sm(1.0),
-                fader_db_gain: 1.0,
-                mute: false,
-                pan_l: sm(l),
-                pan_r: sm(r),
-                lr_on: true,
-                mono: sm(0.0),
-                sends: [sm(0.0); BUSES],
-                solo: false,
+        let (mtx_tx, mtx_rx) = RingBuffer::new(METER_QUEUE);
+        let n = profile.inputs();
+        let nb = (w.threads + 1).min(n);
+        let mut banks = Vec::with_capacity(nb);
+        let mut map = Vec::with_capacity(n);
+        let mut first = 0;
+        for k in 0..nb {
+            let cnt = n / nb + usize::from(k < n % nb);
+            for j in 0..cnt {
+                map.push((k as u8, j as u8));
+            }
+            banks.push(UnsafeCell::new(Bank {
+                first,
+                strips: (0..cnt).map(|_| InputStrip::new(fs, block)).collect(),
+                acc: Accum::new(block),
+                zeros: vec![0.0; block],
+            }));
+            first += cnt;
+        }
+        let sh = Arc::new(Shared {
+            banks,
+            job: UnsafeCell::new(Job {
+                ptr: std::ptr::null(),
+                len: 0,
+                channels: 0,
+                frames: 0,
+            }),
+            gen: AtomicU64::new(0),
+            done: (0..nb).map(|_| AtomicU64::new(0)).collect(),
+            stop: AtomicBool::new(false),
+        });
+        let threads = (1..nb)
+            .map(|k| {
+                let s = sh.clone();
+                let rt = RtConfig {
+                    priority: w.priority,
+                    core: w.cores.get(k - 1).copied(),
+                };
+                std::thread::Builder::new()
+                    .name(format!("x32rm-dsp{k}"))
+                    .spawn(move || worker(s, k, rt))
+                    .expect("spawn dsp worker")
             })
             .collect();
+        let sm = |v| Smoother::new(v, fs, RAMP_MS);
+        let mut bus: Vec<OutStrip> = (0..BUSES).map(|_| OutStrip::new(1, fs, block)).collect();
+        for b in &mut bus {
+            b.lr_on = false;
+        }
         let g = Self {
             profile,
+            fs,
             block,
-            ch,
-            post: vec![0.0; block],
-            bus: vec![0.0; BUSES * block],
-            main: vec![0.0; 2 * block],
-            mono: vec![0.0; block],
-            solo: vec![0.0; 2 * block],
+            sh,
+            threads,
+            map,
+            acc: Accum::new(block),
+            bus,
+            mtx: (0..MATRICES).map(|_| OutStrip::new(1, fs, block)).collect(),
+            main_st: OutStrip::new(2, fs, block),
+            main_m: OutStrip::new(1, fs, block),
+            mtx_sum: vec![0.0; MATRICES * block],
             monitor: sm(1.0),
+            mon_src: MonSource::Lr,
+            mon: vec![0.0; 2 * block],
+            osc: Oscillator::new(fs),
+            osc_on: false,
+            osc_gain: sm(0.0),
+            osc_dest: 18,
+            osc_buf: vec![0.0; block],
             routing: profile.default_routing(),
             params: prx,
-            meters: mtx,
+            meters: mtx_tx,
             meter: MeterFrame::default(),
-            meter_blocks: (sample_rate / (METER_HZ * block as u32)).max(1),
+            meter_blocks: (fs / (METER_HZ * block as u32)).max(1),
             meter_count: 0,
+            late: 0,
         };
         (
             g,
             Control {
                 params: ptx,
-                meters: mrx,
+                meters: mtx_rx,
             },
         )
     }
@@ -168,34 +439,228 @@ impl Graph {
         self.profile
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.fs
+    }
+
+    pub fn workers(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Input strip `i`. Only while the workers are idle (between blocks).
+    fn input(&mut self, i: usize) -> Option<&mut InputStrip> {
+        let (k, j) = *self.map.get(i)?;
+        // SAFETY: called from `process` before the block starts, or with no block running:
+        // every worker has finished (done == gen), so the audio thread owns all banks.
+        Some(unsafe { &mut self.sh.bank(k as usize).strips[j as usize] })
+    }
+
+    fn out(&mut self, s: Strip) -> Option<&mut OutStrip> {
+        match s {
+            Strip::Bus(i) => self.bus.get_mut(i as usize),
+            Strip::Mtx(i) => self.mtx.get_mut(i as usize),
+            Strip::MainSt => Some(&mut self.main_st),
+            Strip::MainM => Some(&mut self.main_m),
+            Strip::Input(_) => None,
+        }
+    }
+
     fn apply(&mut self, p: Param) {
-        let n = self.ch.len();
+        let fs = self.fs;
         match p {
-            Param::Fader { ch, gain } if (ch as usize) < n => {
-                let c = &mut self.ch[ch as usize];
-                c.fader_db_gain = gain;
-                c.fader.set_target(if c.mute { 0.0 } else { gain });
+            Param::Trim { ch, gain } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.trim.set_target(gain)
+                }
             }
-            Param::Mute { ch, on } if (ch as usize) < n => {
-                let c = &mut self.ch[ch as usize];
-                c.mute = on;
-                c.fader.set_target(if on { 0.0 } else { c.fader_db_gain });
+            Param::Delay { ch, on, ms } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.delay.set(on, ms, fs)
+                }
             }
-            Param::Pan { ch, pan } if (ch as usize) < n => {
-                let c = &mut self.ch[ch as usize];
-                let (l, r) = pan_constant_power(pan);
-                c.pan_l.set_target(l);
-                c.pan_r.set_target(r);
+            Param::Hpf { ch, on, slope, f } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.set_hpf(on, slope, f)
+                }
             }
-            Param::LrOn { ch, on } if (ch as usize) < n => self.ch[ch as usize].lr_on = on,
-            Param::MonoLevel { ch, gain } if (ch as usize) < n => {
-                self.ch[ch as usize].mono.set_target(gain)
+            Param::Gate { ch, set, key, kf } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.set_gate(set, key, kf)
+                }
             }
-            Param::Send { ch, bus, gain } if (ch as usize) < n && (bus as usize) < BUSES => {
-                self.ch[ch as usize].sends[bus as usize].set_target(gain)
+            Param::Dyn {
+                strip: Strip::Input(ch),
+                set,
+                pre_eq,
+                key,
+                kf,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.set_dyn(set, pre_eq, key, kf)
+                }
             }
-            Param::Solo { ch, on } if (ch as usize) < n => self.ch[ch as usize].solo = on,
-            Param::MonitorLevel { gain } => self.monitor.set_target(gain),
+            Param::Dyn {
+                strip,
+                set,
+                pre_eq,
+                kf,
+                ..
+            } => {
+                if let Some(s) = self.out(strip) {
+                    s.dynamics.set(set);
+                    s.dyn_pre_eq = pre_eq;
+                    s.dynamics.set_key_filter(kf.on, kf.kind as i32, kf.f);
+                }
+            }
+            Param::EqOn {
+                strip: Strip::Input(ch),
+                on,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.eq.set_on(on)
+                }
+            }
+            Param::EqOn { strip, on } => {
+                if let Some(s) = self.out(strip) {
+                    s.eq.set_on(on)
+                }
+            }
+            Param::EqBand {
+                strip: Strip::Input(ch),
+                band,
+                set,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.set_band(band as usize, set)
+                }
+            }
+            Param::EqBand { strip, band, set } => {
+                if let Some(s) = self.out(strip) {
+                    s.eq.set_band(band as usize, set)
+                }
+            }
+            Param::Fader {
+                strip: Strip::Input(ch),
+                gain,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.level.fader.set_target(gain)
+                }
+            }
+            Param::Fader { strip, gain } => {
+                if let Some(s) = self.out(strip) {
+                    s.level.fader.set_target(gain)
+                }
+            }
+            Param::Mute {
+                strip: Strip::Input(ch),
+                on,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.level.mute.set_target(if on { 0.0 } else { 1.0 })
+                }
+            }
+            Param::Mute { strip, on } => {
+                if let Some(s) = self.out(strip) {
+                    s.level.mute.set_target(if on { 0.0 } else { 1.0 })
+                }
+            }
+            Param::Pan { strip, pan } => {
+                let (l, r) = if strip == Strip::MainSt {
+                    // Balance: unity at center, the other side fades out.
+                    ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
+                } else {
+                    pan_constant_power(pan)
+                };
+                let sm = match strip {
+                    Strip::Input(ch) => self
+                        .input(ch as usize)
+                        .map(|s| (&mut s.pan_l, &mut s.pan_r)),
+                    _ => self.out(strip).map(|s| (&mut s.pan_l, &mut s.pan_r)),
+                };
+                if let Some((a, b)) = sm {
+                    a.set_target(l);
+                    b.set_target(r);
+                }
+            }
+            Param::LrOn {
+                strip: Strip::Input(ch),
+                on,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.lr_on = on
+                }
+            }
+            Param::LrOn { strip, on } => {
+                if let Some(s) = self.out(strip) {
+                    s.lr_on = on
+                }
+            }
+            Param::MonoLevel {
+                strip: Strip::Input(ch),
+                gain,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.mono.set_target(gain)
+                }
+            }
+            Param::MonoLevel { strip, gain } => {
+                if let Some(s) = self.out(strip) {
+                    s.mono.set_target(gain)
+                }
+            }
+            Param::Send { ch, bus, gain, tap } if (bus as usize) < BUSES => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.sends[bus as usize].set_target(gain);
+                    s.taps[bus as usize] = tap;
+                }
+            }
+            Param::MtxSend {
+                src,
+                mtx,
+                l,
+                r,
+                tap,
+            } if (mtx as usize) < MATRICES => {
+                if let Some(s) = self.out(src) {
+                    s.mtx[mtx as usize][0].set_target(l);
+                    s.mtx[mtx as usize][1].set_target(r);
+                    s.mtx_taps[mtx as usize] = tap;
+                }
+            }
+            Param::Solo {
+                strip: Strip::Input(ch),
+                on,
+                afl,
+            } => {
+                if let Some(s) = self.input(ch as usize) {
+                    s.solo = on;
+                    s.afl = afl;
+                }
+            }
+            Param::Solo { strip, on, afl } => {
+                if let Some(s) = self.out(strip) {
+                    s.solo = on;
+                    s.afl = afl;
+                }
+            }
+            Param::Monitor { gain, source } => {
+                self.monitor.set_target(gain);
+                self.mon_src = source;
+            }
+            Param::Osc {
+                on,
+                kind,
+                f,
+                gain,
+                dest,
+            } => {
+                self.osc_on = on;
+                self.osc.kind = kind;
+                self.osc.set_freq(f);
+                self.osc_gain.set_target(if on { gain } else { 0.0 });
+                self.osc_dest = dest;
+            }
             Param::Route { out, src } if (out as usize) < self.routing.len() => {
                 self.routing[out as usize] = src
             }
@@ -203,47 +668,71 @@ impl Graph {
         }
     }
 
-    fn route_source<'s>(&'s self, src: Source, input: &AudioBuf<'s>) -> Option<&'s [f32]> {
-        let b = self.block;
-        Some(match src {
-            Source::Off => return None,
-            Source::Input(i) if i >= 1 && (i as usize) <= input.channels() => {
-                input.channel(i as usize - 1)
+    fn run_banks(&mut self, input: &AudioBuf<'_>) {
+        let nb = self.sh.banks.len();
+        if nb > 1 {
+            // SAFETY: all workers are idle (previous block waited for them).
+            unsafe {
+                *self.sh.job.get() = Job {
+                    ptr: input.as_slice().as_ptr(),
+                    len: input.as_slice().len(),
+                    channels: input.channels(),
+                    frames: input.frames(),
+                };
             }
-            Source::Bus(i) if i >= 1 && (i as usize) <= BUSES => {
-                &self.bus[(i as usize - 1) * b..i as usize * b]
+            let g = self.sh.gen.fetch_add(1, Ordering::Release) + 1;
+            // SAFETY: bank 0 is never touched by a worker.
+            unsafe { self.sh.bank(0).run(input) };
+            let t0 = Instant::now();
+            let limit =
+                Duration::from_nanos(4 * self.block as u64 * 1_000_000_000 / self.fs as u64);
+            let mut late = false;
+            for k in 1..nb {
+                while self.sh.done[k].load(Ordering::Acquire) != g {
+                    if !late && t0.elapsed() > limit {
+                        late = true;
+                    }
+                    std::hint::spin_loop();
+                }
             }
-            Source::MainL => &self.main[..b],
-            Source::MainR => &self.main[b..],
-            Source::Mono => &self.mono,
-            Source::SoloL => &self.solo[..b],
-            Source::SoloR => &self.solo[b..],
-            _ => return None,
-        })
+            if late {
+                self.late += 1;
+            }
+        } else {
+            // SAFETY: no workers.
+            unsafe { self.sh.bank(0).run(input) };
+        }
+        self.acc.clear();
+        for k in 0..nb {
+            // SAFETY: every worker is done with its bank.
+            let b = unsafe { &*self.sh.banks[k].get() };
+            self.acc.add(&b.acc);
+        }
     }
-}
 
-/// `dst += src * gain`, with `gain` ramped when it is moving.
-#[inline]
-fn mix_into(dst: &mut [f32], src: &[f32], g: &mut Smoother) {
-    if g.is_settled() {
-        let k = g.current();
-        if k == 0.0 {
+    fn osc_into(&mut self) {
+        if !self.osc_on && self.osc_gain.is_settled() && self.osc_gain.current() == 0.0 {
             return;
         }
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d += s * k;
-        }
-    } else {
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d += s * g.tick();
+        let b = self.block;
+        self.osc.fill(&mut self.osc_buf, 1.0);
+        apply_gain(&mut self.osc_buf, &mut self.osc_gain);
+        let src = &self.osc_buf;
+        let add = |dst: &mut [f32]| dst.iter_mut().zip(src).for_each(|(d, s)| *d += s);
+        let d = self.osc_dest as usize;
+        match d {
+            0..=15 => add(&mut self.acc.bus[d * b..(d + 1) * b]),
+            16 => add(&mut self.acc.main[..b]),
+            17 => add(&mut self.acc.main[b..]),
+            18 => {
+                add(&mut self.acc.main[..b]);
+                add(&mut self.acc.main[b..]);
+            }
+            19 => add(&mut self.acc.mono),
+            20..=25 => add(&mut self.mtx_sum[(d - 20) * b..(d - 19) * b]),
+            _ => {}
         }
     }
-}
-
-#[inline]
-fn peak(x: &[f32]) -> f32 {
-    x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
 }
 
 impl AudioProcess for Graph {
@@ -253,73 +742,161 @@ impl AudioProcess for Graph {
         }
         let b = self.block;
         debug_assert_eq!(input.frames(), b);
-        self.bus.fill(0.0);
-        self.main.fill(0.0);
-        self.mono.fill(0.0);
-        self.solo.fill(0.0);
-        let any_solo = self.ch.iter().any(|c| c.solo);
-        let n = self.ch.len().min(input.channels());
+        self.run_banks(&input);
+        self.mtx_sum.fill(0.0);
+        self.osc_into();
 
-        for i in 0..n {
-            let x = input.channel(i);
-            let c = &mut self.ch[i];
-            self.meter.inputs[i] = self.meter.inputs[i].max(peak(x));
-            // PFL: pre-fader, mono to both solo sides.
-            if c.solo {
-                for (k, s) in x.iter().enumerate() {
-                    self.solo[k] += s;
-                    self.solo[b + k] += s;
-                }
-            }
-            // Post-fader signal.
-            if c.fader.is_settled() {
-                let k = c.fader.current();
-                for (p, s) in self.post.iter_mut().zip(x) {
-                    *p = s * k;
-                }
-            } else {
-                for (p, s) in self.post.iter_mut().zip(x) {
-                    *p = s * c.fader.tick();
-                }
-            }
-            if c.lr_on {
-                let (ml, mr) = self.main.split_at_mut(b);
-                mix_into(ml, &self.post, &mut c.pan_l);
-                mix_into(mr, &self.post, &mut c.pan_r);
-            }
-            mix_into(&mut self.mono, &self.post, &mut c.mono);
-            for (bus, g) in c.sends.iter_mut().enumerate() {
-                mix_into(&mut self.bus[bus * b..(bus + 1) * b], &self.post, g);
-            }
+        // Input strip meters.
+        for i in 0..self.map.len().min(MAX_INPUTS) {
+            let (k, j) = self.map[i];
+            // SAFETY: workers are idle.
+            let s = unsafe { &mut self.sh.bank(k as usize).strips[j as usize] };
+            let m = &mut self.meter;
+            m.inputs[i] = m.inputs[i].max(std::mem::take(&mut s.meter_in));
+            m.gate_gr[i] = m.gate_gr[i].max(std::mem::take(&mut s.meter_gate));
+            m.dyn_gr[i] = m.dyn_gr[i].max(std::mem::take(&mut s.meter_dyn));
         }
 
-        for k in 0..BUSES {
-            let p = peak(&self.bus[k * b..(k + 1) * b]);
-            self.meter.buses[k] = self.meter.buses[k].max(p);
+        // Buses -> main LR, mono, matrices, solo.
+        let acc = &mut self.acc;
+        for (i, bs) in self.bus.iter_mut().enumerate() {
+            bs.process(&acc.bus[i * b..(i + 1) * b], None, b);
+            let post = &bs.tap_of(0, Tap::Post)[..b];
+            let (ml, mr) = acc.main.split_at_mut(b);
+            // `post` borrows `bs`: the smoothers are copied, stepped, written back.
+            let (mut pl, mut pr, mut mo) = (bs.pan_l, bs.pan_r, bs.mono);
+            if bs.lr_on {
+                mix_into(ml, post, &mut pl);
+                mix_into(mr, post, &mut pr);
+            }
+            mix_into(&mut acc.mono, post, &mut mo);
+            (bs.pan_l, bs.pan_r, bs.mono) = (pl, pr, mo);
+            if bs.solo {
+                acc.any_solo = true;
+                let src = &bs.tap_of(0, if bs.afl { Tap::Post } else { Tap::PostEq })[..b];
+                let (sl, sr) = acc.solo.split_at_mut(b);
+                for k in 0..b {
+                    sl[k] += src[k];
+                    sr[k] += src[k];
+                }
+            }
+            bs.send_mtx(&mut self.mtx_sum, b);
+            self.meter.buses[i] = self.meter.buses[i].max(bs.meter_out[0]);
+            self.meter.bus_gr[i] = self.meter.bus_gr[i].max(bs.meter_dyn);
+            bs.meter_out = [0.0; 2];
+            bs.meter_dyn = 0.0;
         }
-        self.meter.main[0] = self.meter.main[0].max(peak(&self.main[..b]));
-        self.meter.main[1] = self.meter.main[1].max(peak(&self.main[b..]));
-        self.meter.mono = self.meter.mono.max(peak(&self.mono));
 
-        // Monitor: soloed channels, or main LR when nothing is soloed (X32 behaviour).
-        if !any_solo {
-            self.solo.copy_from_slice(&self.main);
+        // Main LR and mono.
+        let (ml, mr) = acc.main.split_at(b);
+        self.main_st.process(ml, Some(mr), b);
+        self.main_st.send_mtx(&mut self.mtx_sum, b);
+        self.main_m.process(&acc.mono, None, b);
+        self.main_m.send_mtx(&mut self.mtx_sum, b);
+        for (s, stereo) in [(&self.main_st, true), (&self.main_m, false)] {
+            if s.solo {
+                acc.any_solo = true;
+                let t = if s.afl { Tap::Post } else { Tap::PostEq };
+                let (sl, sr) = acc.solo.split_at_mut(b);
+                let (l, r) = (
+                    &s.tap_of(0, t)[..b],
+                    &s.tap_of(if stereo { 1 } else { 0 }, t)[..b],
+                );
+                for k in 0..b {
+                    sl[k] += l[k];
+                    sr[k] += r[k];
+                }
+            }
+        }
+        self.meter.main[0] = self.meter.main[0].max(self.main_st.meter_out[0]);
+        self.meter.main[1] = self.meter.main[1].max(self.main_st.meter_out[1]);
+        self.meter.mono = self.meter.mono.max(self.main_m.meter_out[0]);
+        self.meter.main_gr = self.meter.main_gr.max(self.main_st.meter_dyn);
+        self.main_st.meter_out = [0.0; 2];
+        self.main_m.meter_out = [0.0; 2];
+        self.main_st.meter_dyn = 0.0;
+        self.main_m.meter_dyn = 0.0;
+
+        // Matrices.
+        for (i, m) in self.mtx.iter_mut().enumerate() {
+            m.process(&self.mtx_sum[i * b..(i + 1) * b], None, b);
+            if m.solo {
+                acc.any_solo = true;
+                let src = &m.tap_of(0, if m.afl { Tap::Post } else { Tap::PostEq })[..b];
+                let (sl, sr) = acc.solo.split_at_mut(b);
+                for k in 0..b {
+                    sl[k] += src[k];
+                    sr[k] += src[k];
+                }
+            }
+            self.meter.mtx[i] = self.meter.mtx[i].max(m.meter_out[0]);
+            m.meter_out = [0.0; 2];
+            m.meter_dyn = 0.0;
+        }
+
+        // Monitor: soloed signals, else the monitor source (X32 behaviour).
+        let (ol, or) = self.mon.split_at_mut(b);
+        if acc.any_solo {
+            ol.copy_from_slice(&acc.solo[..b]);
+            or.copy_from_slice(&acc.solo[b..]);
+        } else {
+            match self.mon_src {
+                MonSource::Off => {
+                    ol.fill(0.0);
+                    or.fill(0.0);
+                }
+                MonSource::Lr | MonSource::LrC => {
+                    ol.copy_from_slice(&self.main_st.post(0)[..b]);
+                    or.copy_from_slice(&self.main_st.post(1)[..b]);
+                    if self.mon_src == MonSource::LrC {
+                        let m = &self.main_m.post(0)[..b];
+                        for k in 0..b {
+                            ol[k] += m[k];
+                            or[k] += m[k];
+                        }
+                    }
+                }
+                MonSource::Bus(i) => {
+                    let i = (i as usize).min(BUSES - 2);
+                    ol.copy_from_slice(&self.bus[i].post(0)[..b]);
+                    or.copy_from_slice(&self.bus[i + 1].post(0)[..b]);
+                }
+            }
         }
         if !(self.monitor.is_settled() && self.monitor.current() == 1.0) {
-            let (sl, sr) = self.solo.split_at_mut(b);
             for k in 0..b {
                 let g = self.monitor.tick();
-                sl[k] *= g;
-                sr[k] *= g;
+                ol[k] *= g;
+                or[k] *= g;
             }
         }
+        self.meter.solo[0] = self.meter.solo[0].max(peak(ol));
+        self.meter.solo[1] = self.meter.solo[1].max(peak(or));
 
         for o in 0..output.channels() {
             let src = self.routing.get(o).copied().unwrap_or(Source::Off);
-            let pk = match self.route_source(src, &input) {
+            let s: Option<&[f32]> = match src {
+                Source::Off => None,
+                Source::Input(i) if i >= 1 && (i as usize) <= input.channels() => {
+                    Some(input.channel(i as usize - 1))
+                }
+                Source::Bus(i) if i >= 1 && (i as usize) <= BUSES => {
+                    Some(self.bus[i as usize - 1].post(0))
+                }
+                Source::Mtx(i) if i >= 1 && (i as usize) <= MATRICES => {
+                    Some(self.mtx[i as usize - 1].post(0))
+                }
+                Source::MainL => Some(self.main_st.post(0)),
+                Source::MainR => Some(self.main_st.post(1)),
+                Source::Mono => Some(self.main_m.post(0)),
+                Source::SoloL => Some(&self.mon[..b]),
+                Source::SoloR => Some(&self.mon[b..]),
+                _ => None,
+            };
+            let pk = match s {
                 Some(s) => {
-                    output.channel_mut(o).copy_from_slice(s);
-                    peak(s)
+                    output.channel_mut(o).copy_from_slice(&s[..b]);
+                    peak(&s[..b])
                 }
                 None => {
                     output.channel_mut(o).fill(0.0);
@@ -342,110 +919,4 @@ impl AudioProcess for Graph {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const B: usize = 64;
-
-    fn run(g: &mut Graph, inputs: &[f32], blocks: usize) -> Vec<f32> {
-        let n_in = g.profile().inputs();
-        let n_out = g.profile().outputs();
-        let mut out = vec![0.0; n_out * B];
-        for _ in 0..blocks {
-            g.process(
-                AudioBuf::new(inputs, n_in, B),
-                AudioBufMut::new(&mut out, n_out, B),
-            );
-        }
-        out
-    }
-
-    fn dc(profile: IoProfile, ch: usize, v: f32) -> Vec<f32> {
-        let mut x = vec![0.0; profile.inputs() * B];
-        x[ch * B..(ch + 1) * B].fill(v);
-        x
-    }
-
-    fn out_ch(out: &[f32], o: usize) -> f32 {
-        out[o * B + B - 1]
-    }
-
-    #[test]
-    fn center_pan_to_main() {
-        let p = IoProfile::In40Out16;
-        let (mut g, _c) = Graph::new(p, 48_000, B);
-        let out = run(&mut g, &dc(p, 0, 1.0), 2);
-        let (l, r) = pan_constant_power(0.0);
-        assert!((out_ch(&out, 0) - l).abs() < 1e-6);
-        assert!((out_ch(&out, 1) - r).abs() < 1e-6);
-    }
-
-    #[test]
-    fn mute_ramps_to_silence() {
-        let p = IoProfile::In32Out8;
-        let (mut g, mut c) = Graph::new(p, 48_000, B);
-        c.params.push(Param::Mute { ch: 0, on: true }).unwrap();
-        let out = run(&mut g, &dc(p, 0, 1.0), 1);
-        // First sample of the ramp is not silent (no click), last block is silent.
-        assert!(out[0] > 0.7);
-        let out = run(&mut g, &dc(p, 0, 1.0), 10);
-        assert_eq!(out_ch(&out, 0), 0.0);
-    }
-
-    #[test]
-    fn send_reaches_bus_output() {
-        let p = IoProfile::In40Out16;
-        let (mut g, mut c) = Graph::new(p, 48_000, B);
-        c.params
-            .push(Param::Send {
-                ch: 3,
-                bus: 0,
-                gain: 0.5,
-            })
-            .unwrap();
-        let out = run(&mut g, &dc(p, 3, 1.0), 10);
-        // Default routing: output 4 (index 3) = bus 1.
-        assert!((out_ch(&out, 3) - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn solo_output_follows_main_then_pfl() {
-        let p = IoProfile::In32Out2;
-        let (mut g, mut c) = Graph::new(p, 48_000, B);
-        let mut x = dc(p, 0, 1.0);
-        x[B..2 * B].fill(0.25); // channel 2
-        c.params.push(Param::Fader { ch: 1, gain: 0.0 }).unwrap();
-        let out = run(&mut g, &x, 10);
-        // No solo: solo pair (outputs 3-4) = main.
-        assert!((out_ch(&out, 2) - out_ch(&out, 0)).abs() < 1e-6);
-        // Solo channel 2: PFL ignores its fader at 0.
-        c.params.push(Param::Solo { ch: 1, on: true }).unwrap();
-        let out = run(&mut g, &x, 1);
-        assert!((out_ch(&out, 2) - 0.25).abs() < 1e-6);
-        assert!((out_ch(&out, 3) - 0.25).abs() < 1e-6);
-    }
-
-    #[test]
-    fn route_input_direct() {
-        let p = IoProfile::In32Out8;
-        let (mut g, mut c) = Graph::new(p, 48_000, B);
-        c.params
-            .push(Param::Route {
-                out: 5,
-                src: Source::Input(7),
-            })
-            .unwrap();
-        let out = run(&mut g, &dc(p, 6, 0.3), 1);
-        assert_eq!(out_ch(&out, 5), 0.3);
-    }
-
-    #[test]
-    fn meters_are_sent() {
-        let p = IoProfile::In32Out8;
-        let (mut g, mut c) = Graph::new(p, 48_000, B);
-        run(&mut g, &dc(p, 2, 0.5), 30);
-        let f = c.meters.pop().expect("meter frame");
-        assert_eq!(f.inputs[2], 0.5);
-        assert!(f.outputs[0] > 0.3);
-    }
-}
+mod tests;

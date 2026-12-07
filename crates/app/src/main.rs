@@ -48,6 +48,22 @@ enum Cmd {
         /// Block size. Default: 64 at 44.1/48 kHz, 128 at 96 kHz.
         #[arg(long)]
         block: Option<usize>,
+        /// Extra DSP worker threads for the input strips.
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+    },
+    /// Render a WAV file through the mixer offline (WAV channel N = input N).
+    Render {
+        /// Input WAV (44.1, 48 or 96 kHz).
+        input: PathBuf,
+        /// Output WAV: all engine outputs (solo pair last), 32-bit float.
+        output: PathBuf,
+        /// Mixer state: an X32 scene file (.scn). Default: the X32 default state, faders at 0 dB.
+        #[arg(long)]
+        scene: Option<PathBuf>,
+        /// I/O profile: 40x16, 32x8 or 32x2.
+        #[arg(long, value_parser = parse_profile, default_value = "40x16")]
+        profile: IoProfile,
     },
     /// Print the default config file.
     DefaultConfig,
@@ -72,10 +88,17 @@ fn main() -> anyhow::Result<()> {
             profile,
             rate,
             block,
+            workers,
         } => {
-            bench(seconds, profile, rate, block);
+            bench(seconds, profile, rate, block, workers);
             Ok(())
         }
+        Cmd::Render {
+            input,
+            output,
+            scene,
+            profile,
+        } => render(&input, &output, scene.as_deref(), profile),
         Cmd::Run => {
             let (mut cfg, path) = Config::load(cli.config.as_deref())?;
             if let Some(r) = cli.role {
@@ -92,7 +115,17 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-fn bench(seconds: f64, profile: Option<IoProfile>, rate: Option<u32>, block: Option<usize>) {
+fn bench(
+    seconds: f64,
+    profile: Option<IoProfile>,
+    rate: Option<u32>,
+    block: Option<usize>,
+    workers: usize,
+) {
+    let w = engine::Workers {
+        threads: workers,
+        ..Default::default()
+    };
     let profiles = profile.map(|p| vec![p]).unwrap_or(vec![
         IoProfile::In40Out16,
         IoProfile::In32Out8,
@@ -108,7 +141,7 @@ fn bench(seconds: f64, profile: Option<IoProfile>, rate: Option<u32>, block: Opt
     for p in profiles {
         for &r in &rates {
             let b = block.unwrap_or_else(|| audio::default_block_size(r));
-            let res = engine::bench::run(p, r, b, seconds);
+            let res = engine::bench::run_with(p, r, b, seconds, &w);
             println!(
                 "{:<8} {:>7} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>8.2}",
                 format!("{}x{}", p.inputs(), p.outputs()),
@@ -123,8 +156,46 @@ fn bench(seconds: f64, profile: Option<IoProfile>, rate: Option<u32>, block: Opt
         }
     }
     println!(
-        "Single thread, Phase 1 placeholder graph. % = share of one block period on one core."
+        "All DSP features on (no FX). {} worker thread(s) + the audio thread. % = share of one block period.",
+        workers
     );
+}
+
+fn render(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    scene: Option<&std::path::Path>,
+    profile: IoProfile,
+) -> anyhow::Result<()> {
+    use model::{Mixer, Origin};
+    let mut m = Mixer::new();
+    match scene {
+        Some(p) => {
+            let bytes = std::fs::read(p)?;
+            let f = model::scene::parse_scene(&model::scene::decode_latin1(&bytes));
+            let st = model::scene::apply_scene(&mut m, &f, Origin::Scene, |_| false);
+            log::info!(
+                "scene {:?}: {} lines, {} unknown nodes, {} bad values",
+                f.name,
+                st.lines,
+                st.unknown_nodes,
+                st.bad_tokens
+            );
+        }
+        None => {
+            for i in 0..profile.inputs() {
+                m.set_path(
+                    &format!("{}/mix/fader", engine::bind::strip_path(i)),
+                    x32osc::Value::F(0.75),
+                    Origin::Local,
+                );
+            }
+            m.set_path("/main/st/mix/fader", x32osc::Value::F(0.75), Origin::Local);
+        }
+    }
+    let rate = engine::render::render_wav(&m, profile, input, output)?;
+    println!("{} -> {} ({rate} Hz)", input.display(), output.display());
+    Ok(())
 }
 
 fn run(cfg: Config) -> anyhow::Result<()> {

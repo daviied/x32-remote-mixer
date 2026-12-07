@@ -85,6 +85,7 @@ dependencies = [
  "tokio",
  "toml",
  "web",
+ "x32osc",
 ]
 
 [[package]]
@@ -251,6 +252,7 @@ dependencies = [
  "anyhow",
  "audio",
  "dsp",
+ "hound",
  "log",
  "model",
  "rtrb",

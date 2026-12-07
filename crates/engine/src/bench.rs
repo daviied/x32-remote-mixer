@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use audio::{AudioBuf, AudioBufMut, AudioProcess};
 
-use crate::graph::{Graph, Param};
+use crate::graph::{Control, Graph, Param, Strip, Workers, MATRICES};
 use crate::io::IoProfile;
+use crate::strip::{KeyFilt, Tap};
 use crate::BUSES;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,34 +30,165 @@ impl BenchResult {
     }
 }
 
-/// Runs `seconds` of audio through a graph with every feature on: all sends, mono, pan,
-/// two soloed channels, and one fader moving every block (smoothers busy).
-pub fn run(profile: IoProfile, sample_rate: u32, block: usize, seconds: f64) -> BenchResult {
-    dsp::denormal::flush_to_zero();
-    let (mut g, mut ctl) = Graph::new(profile, sample_rate, block);
+/// Every strip feature on: trim, delay, HPF 24 dB, gate, compressor, all EQ bands, pan, mono,
+/// all 16 sends (mixed taps), bus/matrix/main dynamics and EQ, all matrix sends, two solos,
+/// and one fader moving every block (smoothers busy).
+pub fn setup(profile: IoProfile, ctl: &mut Control, g: &mut Graph, block: usize) {
+    use dsp::dynamics::{DynSet, GateMode, GateSet};
+    use dsp::eq::{BandSet, EqType, HpSlope};
     let n_in = profile.inputs();
     let n_out = profile.outputs();
-    for ch in 0..n_in as u8 {
-        let _ = ctl.params.push(Param::Pan {
-            ch,
-            pan: (ch as f32 / n_in as f32) * 2.0 - 1.0,
-        });
-        let _ = ctl.params.push(Param::MonoLevel { ch, gain: 0.5 });
-        for bus in 0..BUSES as u8 {
-            let _ = ctl.params.push(Param::Send {
-                ch,
-                bus,
-                gain: 0.25,
-            });
-        }
-        // Drain while filling so the queue never overflows.
+    let drain = |g: &mut Graph| {
         g.process(
             AudioBuf::new(&vec![0.0; n_in * block], n_in, block),
             AudioBufMut::new(&mut vec![0.0; n_out * block], n_out, block),
-        );
+        )
+    };
+    let dynset = DynSet {
+        on: true,
+        thr: -30.0,
+        rms: true,
+        ..Default::default()
+    };
+    let eq = |s: Strip, bands: u8, out: &mut Vec<Param>| {
+        for band in 0..bands {
+            let set = BandSet {
+                kind: EqType::Peq,
+                f: 100.0 * (band as f32 + 1.0).powi(2),
+                g: 3.0,
+                q: 2.0,
+            };
+            out.push(Param::EqBand {
+                strip: s,
+                band,
+                set,
+            });
+        }
+    };
+    for ch in 0..n_in as u8 {
+        let s = Strip::Input(ch);
+        let mut p = vec![
+            Param::Trim { ch, gain: 1.2 },
+            Param::Delay {
+                ch,
+                on: true,
+                ms: 5.0,
+            },
+            Param::Hpf {
+                ch,
+                on: true,
+                slope: HpSlope::Db24,
+                f: 80.0,
+            },
+            Param::Gate {
+                ch,
+                set: GateSet {
+                    on: true,
+                    mode: GateMode::Exp3,
+                    thr: -60.0,
+                    ..Default::default()
+                },
+                key: 0,
+                kf: KeyFilt {
+                    on: true,
+                    kind: 6,
+                    f: 1000.0,
+                },
+            },
+            Param::Dyn {
+                strip: s,
+                set: dynset,
+                pre_eq: false,
+                key: 0,
+                kf: KeyFilt::default(),
+            },
+            Param::Pan {
+                strip: s,
+                pan: (ch as f32 / n_in as f32) * 2.0 - 1.0,
+            },
+            Param::MonoLevel {
+                strip: s,
+                gain: 0.5,
+            },
+        ];
+        eq(s, 4, &mut p);
+        for bus in 0..BUSES as u8 {
+            p.push(Param::Send {
+                ch,
+                bus,
+                gain: 0.25,
+                tap: if bus % 2 == 0 { Tap::Post } else { Tap::Pre },
+            });
+        }
+        for x in p {
+            let _ = ctl.params.push(x);
+        }
+        // Drain while filling so the queue never overflows.
+        drain(g);
     }
-    let _ = ctl.params.push(Param::Solo { ch: 0, on: true });
-    let _ = ctl.params.push(Param::Solo { ch: 1, on: true });
+    let outs: Vec<Strip> = (0..BUSES as u8)
+        .map(Strip::Bus)
+        .chain((0..MATRICES as u8).map(Strip::Mtx))
+        .chain([Strip::MainSt, Strip::MainM])
+        .collect();
+    for s in outs {
+        let mut p = vec![Param::Dyn {
+            strip: s,
+            set: dynset,
+            pre_eq: false,
+            key: 0,
+            kf: KeyFilt::default(),
+        }];
+        eq(s, 6, &mut p);
+        if let Strip::Bus(_) = s {
+            p.push(Param::LrOn { strip: s, on: true });
+        }
+        if !matches!(s, Strip::Mtx(_)) {
+            for mtx in 0..MATRICES as u8 {
+                p.push(Param::MtxSend {
+                    src: s,
+                    mtx,
+                    l: 0.3,
+                    r: 0.3,
+                    tap: Tap::Post,
+                });
+            }
+        }
+        for x in p {
+            let _ = ctl.params.push(x);
+        }
+        drain(g);
+    }
+    let _ = ctl.params.push(Param::Solo {
+        strip: Strip::Input(0),
+        on: true,
+        afl: false,
+    });
+    let _ = ctl.params.push(Param::Solo {
+        strip: Strip::Input(1),
+        on: true,
+        afl: true,
+    });
+    drain(g);
+}
+
+/// Runs `seconds` of audio through a graph with every feature on (see [`setup`]).
+pub fn run(profile: IoProfile, sample_rate: u32, block: usize, seconds: f64) -> BenchResult {
+    run_with(profile, sample_rate, block, seconds, &Workers::default())
+}
+
+pub fn run_with(
+    profile: IoProfile,
+    sample_rate: u32,
+    block: usize,
+    seconds: f64,
+    w: &Workers,
+) -> BenchResult {
+    dsp::denormal::flush_to_zero();
+    let (mut g, mut ctl) = Graph::with_workers(profile, sample_rate, block, w);
+    let n_in = profile.inputs();
+    let n_out = profile.outputs();
+    setup(profile, &mut ctl, &mut g, block);
 
     let mut rng = 0x9E37_79B9u32;
     let input: Vec<f32> = (0..n_in * block)
@@ -74,7 +206,7 @@ pub fn run(profile: IoProfile, sample_rate: u32, block: usize, seconds: f64) -> 
     let mut times = Vec::with_capacity(blocks);
     for k in 0..blocks {
         let _ = ctl.params.push(Param::Fader {
-            ch: (k % n_in) as u8,
+            strip: Strip::Input((k % n_in) as u8),
             gain: if k % 2 == 0 { 0.5 } else { 1.0 },
         });
         while ctl.meters.pop().is_ok() {}

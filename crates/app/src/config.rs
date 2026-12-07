@@ -112,6 +112,8 @@ pub struct AudioConfig {
     /// "40x16", "32x8" or "32x2". Each adds a dedicated solo output pair.
     pub io_profile: IoProfile,
     pub rt: RtConfig,
+    /// Extra DSP threads for the input strips: threads, cores, priority.
+    pub workers: engine::Workers,
     pub sim: SimConfig,
 }
 
@@ -214,6 +216,7 @@ impl Default for AudioConfig {
             block_size: 0,
             io_profile: IoProfile::default(),
             rt: RtConfig::default(),
+            workers: engine::Workers::default(),
             sim: SimConfig::default(),
         }
     }
@@ -313,6 +316,14 @@ impl Config {
         anyhow::ensure!(
             (16..=1024).contains(&b) && b.is_multiple_of(16),
             "audio.block_size must be 0 or a multiple of 16 in 16..=1024"
+        );
+        anyhow::ensure!(
+            a.workers.threads <= 7,
+            "audio.workers.threads must be 0..=7"
+        );
+        anyhow::ensure!(
+            a.rt.core.is_none() || !a.workers.cores.contains(&a.rt.core.unwrap()),
+            "audio.workers.cores must not include audio.rt.core"
         );
         if let Some(core) = a.rt.core {
             anyhow::ensure!(core < 256, "audio.rt.core out of range");

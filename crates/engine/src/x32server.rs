@@ -68,6 +68,8 @@ struct Client {
 
 /// Meter values for `/meters/N` from the latest engine frame. Unknown banks are zeros.
 pub fn meter_bank(n: u8, f: &MeterFrame) -> Vec<f32> {
+    // Gain reduction in dB to a linear gain factor.
+    let gr = |db: f32| 10f32.powf(-db / 20.0);
     let ch = |i: usize| f.inputs.get(i).copied().unwrap_or(0.0);
     match n {
         // 32 ch, 8 aux, 8 fx returns, 16 bus, 6 mtx
@@ -75,21 +77,24 @@ pub fn meter_bank(n: u8, f: &MeterFrame) -> Vec<f32> {
             let mut v: Vec<f32> = (0..40).map(ch).collect();
             v.extend([0.0; 8]);
             v.extend(f.buses);
-            v.extend([0.0; 6]);
+            v.extend(f.mtx);
             v
         }
         // 32 ch, 32 gate gain, 32 dyn gain (1.0 = no reduction)
         1 => {
             let mut v: Vec<f32> = (0..32).map(ch).collect();
-            v.extend([1.0; 64]);
+            v.extend(f.gate_gr[..32].iter().map(|&d| gr(d)));
+            v.extend(f.dyn_gr[..32].iter().map(|&d| gr(d)));
             v
         }
         // 16 bus, 6 mtx, L, R, mono, 16 bus dyn, 6 mtx dyn, LR dyn, mono dyn
         2 => {
             let mut v = f.buses.to_vec();
-            v.extend([0.0; 6]);
+            v.extend(f.mtx);
             v.extend([f.main[0], f.main[1], f.mono]);
-            v.extend([1.0; 24]);
+            v.extend(f.bus_gr.iter().map(|&d| gr(d)));
+            v.extend([1.0; 6]);
+            v.extend([gr(f.main_gr), 1.0]);
             v
         }
         // 6 aux sends, 8 aux returns, 8 fx returns

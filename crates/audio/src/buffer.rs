@@ -24,6 +24,11 @@ impl<'a> AudioBuf<'a> {
     pub fn frames(&self) -> usize {
         self.frames
     }
+    /// All channels, planar.
+    #[inline]
+    pub fn as_slice(&self) -> &'a [f32] {
+        self.data
+    }
     #[inline]
     pub fn channel(&self, c: usize) -> &'a [f32] {
         &self.data[c * self.frames..(c + 1) * self.frames]

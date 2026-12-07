@@ -156,7 +156,8 @@ impl Generator {
     }
 }
 
-fn load_wav(path: &PathBuf) -> anyhow::Result<Vec<Vec<f32>>> {
+/// Reads a WAV file (int or float) as one `Vec` per channel.
+pub fn load_wav(path: &std::path::Path) -> anyhow::Result<Vec<Vec<f32>>> {
     let mut r = hound::WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
     let spec = r.spec();
     let nch = spec.channels as usize;
@@ -313,6 +314,26 @@ impl AudioBackend for SimBackend {
             thread: Some(thread),
         }))
     }
+}
+
+/// Writes channels as a 32-bit float WAV file.
+pub fn write_wav(path: &std::path::Path, ch: &[Vec<f32>], rate: u32) -> anyhow::Result<()> {
+    let spec = hound::WavSpec {
+        channels: ch.len() as u16,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec)
+        .with_context(|| format!("create {}", path.display()))?;
+    let n = ch.iter().map(Vec::len).max().unwrap_or(0);
+    for i in 0..n {
+        for c in ch {
+            w.write_sample(c.get(i).copied().unwrap_or(0.0))?;
+        }
+    }
+    w.finalize()?;
+    Ok(())
 }
 
 #[cfg(test)]

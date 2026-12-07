@@ -45,7 +45,8 @@ fn start_audio(cfg: &Config) -> anyhow::Result<(Box<dyn RunningStream>, Control)
             )
         }
     };
-    let (graph, control) = engine::Graph::new(a.io_profile, a.sample_rate, a.block());
+    let (graph, control) =
+        engine::Graph::with_workers(a.io_profile, a.sample_rate, a.block(), &a.workers);
     let s = backend
         .start(sc, a.rt, Box::new(graph))
         .context("start audio")?;

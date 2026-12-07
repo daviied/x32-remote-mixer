@@ -1,0 +1,377 @@
+use super::*;
+use dsp::dynamics::GateMode;
+use dsp::eq::EqType;
+
+const B: usize = 64;
+
+fn run(g: &mut Graph, inputs: &[f32], blocks: usize) -> Vec<f32> {
+    let n_in = g.profile().inputs();
+    let n_out = g.profile().outputs();
+    let mut out = vec![0.0; n_out * B];
+    for _ in 0..blocks {
+        g.process(
+            AudioBuf::new(inputs, n_in, B),
+            AudioBufMut::new(&mut out, n_out, B),
+        );
+    }
+    out
+}
+
+fn dc(profile: IoProfile, ch: usize, v: f32) -> Vec<f32> {
+    let mut x = vec![0.0; profile.inputs() * B];
+    x[ch * B..(ch + 1) * B].fill(v);
+    x
+}
+
+fn out_ch(out: &[f32], o: usize) -> f32 {
+    out[o * B + B - 1]
+}
+
+fn push(c: &mut Control, p: Param) {
+    c.params.push(p).unwrap();
+}
+
+const C3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+#[test]
+fn center_pan_to_main() {
+    let p = IoProfile::In40Out16;
+    let (mut g, _c) = Graph::new(p, 48_000, B);
+    let out = run(&mut g, &dc(p, 0, 1.0), 2);
+    assert!((out_ch(&out, 0) - C3DB).abs() < 1e-6);
+    assert!((out_ch(&out, 1) - C3DB).abs() < 1e-6);
+}
+
+#[test]
+fn mute_ramps_to_silence() {
+    let p = IoProfile::In32Out8;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Mute {
+            strip: Strip::Input(0),
+            on: true,
+        },
+    );
+    let out = run(&mut g, &dc(p, 0, 1.0), 1);
+    assert!(out[0] > 0.6);
+    let out = run(&mut g, &dc(p, 0, 1.0), 10);
+    assert_eq!(out_ch(&out, 0), 0.0);
+}
+
+#[test]
+fn send_reaches_bus_output() {
+    let p = IoProfile::In40Out16;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Send {
+            ch: 3,
+            bus: 0,
+            gain: 0.5,
+            tap: Tap::Post,
+        },
+    );
+    let out = run(&mut g, &dc(p, 3, 1.0), 10);
+    // Default routing: output 4 (index 3) = bus 1.
+    assert!((out_ch(&out, 3) - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn bus_to_main_and_matrix() {
+    let p = IoProfile::In40Out16;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::LrOn {
+            strip: Strip::Input(0),
+            on: false,
+        },
+    );
+    push(
+        &mut c,
+        Param::Send {
+            ch: 0,
+            bus: 2,
+            gain: 1.0,
+            tap: Tap::Post,
+        },
+    );
+    push(
+        &mut c,
+        Param::LrOn {
+            strip: Strip::Bus(2),
+            on: true,
+        },
+    );
+    push(
+        &mut c,
+        Param::Fader {
+            strip: Strip::Bus(2),
+            gain: 0.5,
+        },
+    );
+    push(
+        &mut c,
+        Param::MtxSend {
+            src: Strip::Bus(2),
+            mtx: 1,
+            l: 1.0,
+            r: 0.0,
+            tap: Tap::Pre,
+        },
+    );
+    push(
+        &mut c,
+        Param::Route {
+            out: 4,
+            src: Source::Mtx(2),
+        },
+    );
+    let out = run(&mut g, &dc(p, 0, 1.0), 10);
+    assert!((out_ch(&out, 0) - 0.5 * C3DB).abs() < 1e-5);
+    // Pre-fader matrix send ignores the bus fader.
+    assert!((out_ch(&out, 4) - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn main_fader_and_balance() {
+    let p = IoProfile::In32Out2;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Fader {
+            strip: Strip::MainSt,
+            gain: 0.5,
+        },
+    );
+    push(
+        &mut c,
+        Param::Pan {
+            strip: Strip::MainSt,
+            pan: 1.0,
+        },
+    );
+    let out = run(&mut g, &dc(p, 0, 1.0), 10);
+    assert!(out_ch(&out, 0).abs() < 1e-6);
+    assert!((out_ch(&out, 1) - 0.5 * C3DB).abs() < 1e-5);
+}
+
+#[test]
+fn solo_output_follows_main_then_pfl() {
+    let p = IoProfile::In32Out2;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    let mut x = dc(p, 0, 1.0);
+    x[B..2 * B].fill(0.25);
+    push(
+        &mut c,
+        Param::Fader {
+            strip: Strip::Input(1),
+            gain: 0.0,
+        },
+    );
+    let out = run(&mut g, &x, 10);
+    assert!((out_ch(&out, 2) - out_ch(&out, 0)).abs() < 1e-6);
+    push(
+        &mut c,
+        Param::Solo {
+            strip: Strip::Input(1),
+            on: true,
+            afl: false,
+        },
+    );
+    let out = run(&mut g, &x, 1);
+    assert!((out_ch(&out, 2) - 0.25).abs() < 1e-6);
+    assert!((out_ch(&out, 3) - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn monitor_source_off_and_bus_pair() {
+    let p = IoProfile::In32Out2;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Monitor {
+            gain: 1.0,
+            source: MonSource::Off,
+        },
+    );
+    let out = run(&mut g, &dc(p, 0, 1.0), 4);
+    assert_eq!(out_ch(&out, 2), 0.0);
+    push(
+        &mut c,
+        Param::Send {
+            ch: 0,
+            bus: 5,
+            gain: 1.0,
+            tap: Tap::Post,
+        },
+    );
+    push(
+        &mut c,
+        Param::Monitor {
+            gain: 1.0,
+            source: MonSource::Bus(4),
+        },
+    );
+    let out = run(&mut g, &dc(p, 0, 1.0), 10);
+    assert_eq!(out_ch(&out, 2), 0.0);
+    assert!((out_ch(&out, 3) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn route_input_direct() {
+    let p = IoProfile::In32Out8;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Route {
+            out: 5,
+            src: Source::Input(7),
+        },
+    );
+    let out = run(&mut g, &dc(p, 6, 0.3), 1);
+    assert_eq!(out_ch(&out, 5), 0.3);
+}
+
+#[test]
+fn oscillator_to_bus() {
+    let p = IoProfile::In40Out16;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Osc {
+            on: true,
+            kind: OscType::Sine,
+            f: 1000.0,
+            gain: 0.1,
+            dest: 0,
+        },
+    );
+    let x = vec![0.0; p.inputs() * B];
+    let mut pk = 0.0f32;
+    for _ in 0..50 {
+        let out = run(&mut g, &x, 1);
+        pk = pk.max(peak(&out[3 * B..4 * B]));
+    }
+    assert!((pk - 0.1 * std::f32::consts::SQRT_2).abs() < 0.01, "{pk}");
+}
+
+#[test]
+fn meters_are_sent() {
+    let p = IoProfile::In32Out8;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    run(&mut g, &dc(p, 2, 0.5), 30);
+    let f = c.meters.pop().expect("meter frame");
+    assert_eq!(f.inputs[2], 0.5);
+    assert!(f.outputs[0] > 0.3);
+}
+
+#[test]
+fn trim_hpf_gate_dyn_eq_chain() {
+    let p = IoProfile::In32Out2;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    let s = Strip::Input(0);
+    push(&mut c, Param::Trim { ch: 0, gain: -2.0 });
+    push(
+        &mut c,
+        Param::Hpf {
+            ch: 0,
+            on: true,
+            slope: HpSlope::Db24,
+            f: 100.0,
+        },
+    );
+    push(
+        &mut c,
+        Param::Gate {
+            ch: 0,
+            set: GateSet {
+                on: true,
+                mode: GateMode::Gate,
+                thr: -20.0,
+                ..Default::default()
+            },
+            key: 0,
+            kf: KeyFilt::default(),
+        },
+    );
+    push(
+        &mut c,
+        Param::Dyn {
+            strip: s,
+            set: DynSet {
+                on: true,
+                thr: -40.0,
+                ..Default::default()
+            },
+            pre_eq: false,
+            key: 0,
+            kf: KeyFilt::default(),
+        },
+    );
+    push(
+        &mut c,
+        Param::EqBand {
+            strip: s,
+            band: 1,
+            set: BandSet {
+                kind: EqType::Peq,
+                f: 1000.0,
+                g: 6.0,
+                q: 2.0,
+            },
+        },
+    );
+    // DC is removed by the HPF; the meter shows the inverted, trimmed input.
+    run(&mut g, &dc(p, 0, 0.25), 200);
+    let mut f = MeterFrame::default();
+    while let Ok(m) = c.meters.pop() {
+        f = m;
+    }
+    assert!((f.inputs[0] - 0.5).abs() < 1e-6);
+    assert!(f.gate_gr[0] > 10.0, "{}", f.gate_gr[0]);
+}
+
+#[test]
+fn workers_give_the_same_result() {
+    let p = IoProfile::In40Out16;
+    let mut x = vec![0.0; p.inputs() * B];
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5;
+    }
+    let setup = |c: &mut Control| {
+        for ch in 0..40u8 {
+            push(
+                c,
+                Param::Send {
+                    ch,
+                    bus: ch % 16,
+                    gain: 0.5,
+                    tap: Tap::Pre,
+                },
+            );
+            push(
+                c,
+                Param::Pan {
+                    strip: Strip::Input(ch),
+                    pan: ch as f32 / 40.0 - 0.5,
+                },
+            );
+        }
+    };
+    let (mut a, mut ca) = Graph::new(p, 48_000, B);
+    setup(&mut ca);
+    let w = Workers {
+        threads: 3,
+        ..Default::default()
+    };
+    let (mut b, mut cb) = Graph::with_workers(p, 48_000, B, &w);
+    assert_eq!(b.workers(), 3);
+    setup(&mut cb);
+    let oa = run(&mut a, &x, 20);
+    let ob = run(&mut b, &x, 20);
+    for (u, v) in oa.iter().zip(&ob) {
+        assert!((u - v).abs() < 1e-5);
+    }
+}

@@ -68,6 +68,8 @@ pub enum Source {
     Input(u8),
     /// Mix bus, 1-based.
     Bus(u8),
+    /// Matrix, 1-based.
+    Mtx(u8),
     MainL,
     MainR,
     Mono,

@@ -35,7 +35,32 @@ In X32-Edit, enter the address of the machine that runs `x32rm` (or use its disc
 
 Known gaps (Phase 3): FX parameters use raw 0..1 values (per-FX text tables come with FX in Phase 9); `/-prefs` nodes are not served; meter banks 4â€“16 are zeros.
 
-The DSP graph is still the Phase 1 placeholder (fader, mute, pan, 16 post-fader sends, LR, mono, PFL solo, DCAs and mute groups). The X32 channel strip comes in Phase 4.
+## DSP (Phase 4)
+
+| Strip | Processing |
+|---|---|
+| Channel 1–32 | trim, polarity, delay (0.3–500 ms), HPF 12/18/24 dB/oct, gate (EXP2/3/4, GATE, DUCK) with key source and key filter, compressor/expander (peak/RMS, LIN/LOG, knee, makeup, mix, auto, pre/post EQ) with key source and filter, 4-band EQ (LCut, LShv, PEQ, VEQ, HShv, HCut), mute, fader, pan, LR, mono, 16 sends (tap IN/LC, <-EQ, EQ->, PRE, POST, GRP = POST) |
+| Aux 1–8 | trim, polarity, 4-band EQ, mute, fader, pan, LR, mono, 16 sends |
+| Bus 1–16 | compressor, 6-band EQ, mute, fader, LR + pan, mono, 6 matrix sends |
+| Matrix 1–6 | compressor, 6-band EQ, mute, fader |
+| Main LR, mono | compressor (linked stereo), 6-band EQ, mute, fader, balance, 6 matrix sends |
+
+- DCAs and mute groups fold into each strip. Bus link (pan on the odd send) and matrix link are applied to the sends.
+- Solo: PFL/AFL per `/config/solo/chmode` and `busmode`, DCA solo, X32 monitor source (OFF, LR, LR+C, AUX56, AUX78), level, dim, mute.
+- Oscillator: sine, pink, white; F1/F2; destinations bus 1–16, L, R, L+R, M/C, matrix 1–6.
+- Meters: input, gate and compressor gain reduction, bus, matrix, main, monitor (`/meters/0`–`/meters/3`).
+- EQ and HPF are f64. Gain and dynamics are f32. All parameters ramp (10 ms gain, 20 ms EQ glide).
+- Threads: `audio.workers.threads` extra threads run groups of input strips; `audio.workers.cores` pins them. Buses, matrices and main run on the audio thread.
+
+Known gaps: inserts and FX returns (Phase 9), automix, channel/bus link parameter mirroring (the console copies linked settings; X32-Edit does this on a real X32), mono LCR mode, solo source trim. Curve details to compare with a real X32: shelf and cut Q mapping, knee width (6 dB per step), VEQ shape.
+
+### Offline render
+
+```sh
+x32rm render --scene my.scn --profile 40x16 in.wav out.wav
+```
+
+WAV channel N feeds input N. The output WAV holds all engine outputs (solo pair last). Use it to compare the engine with recordings from a real X32.
 
 ## I/O profiles
 
@@ -78,7 +103,8 @@ Open `http://127.0.0.1:8080/` and log in.
 | Command | What it does |
 |---|---|
 | `x32rm run` | Runs the role from the config (default command). `--role site\|remote` overrides it. |
-| `x32rm bench [--seconds N] [--profile 40x16] [--rate 48000] [--block 64]` | Runs the full graph offline and prints block time (mean, p99, max) per profile and rate. |
+| `x32rm bench [--seconds N] [--profile 40x16] [--rate 48000] [--block 64] [--workers N]` | Runs the full graph (all DSP on) offline and prints block time (mean, p99, max) per profile and rate. |
+| `x32rm render [--scene F.scn] [--profile P] IN.wav OUT.wav` | Offline render through the mixer. |
 | `x32rm default-config` | Prints the default config. |
 | `-c, --config FILE` | Config file. Default: `/etc/x32rm/config.toml` on Linux, `./x32rm.toml` elsewhere. |
 
@@ -96,6 +122,7 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | `audio.block_size` | `0` | 0 = 64 at 44.1/48 kHz, 128 at 96 kHz |
 | `audio.io_profile` | `40x16` | see above |
 | `audio.rt.priority`, `audio.rt.core` | `0`, none | SCHED_FIFO priority and CPU pin (Linux) |
+| `audio.workers.threads`, `.cores`, `.priority` | `0`, `[]`, `0` | Extra DSP threads for input strips. Pi 5: 2 threads on isolated cores. Never the dc-core/Inferno core. |
 | `audio.sim.source` | `tones` | `tones`, `pink`, `silence`, `file` (`audio.sim.file` = WAV) |
 | `web.bind` | `["127.0.0.1:8080"]` | LAN/VPN addresses only. Never a public interface. |
 | `web.password` | empty | Prefer the `X32RM_WEB_PASSWORD` environment variable. At least 8 characters. |
