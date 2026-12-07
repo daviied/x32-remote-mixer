@@ -323,7 +323,7 @@ impl HwBackend {
             .store(cfg.block_period_ns(), Ordering::Relaxed);
         let threads = match self.mode {
             Mode::Usb => vec![usb::start(
-                *self,
+                self,
                 cfg,
                 rt,
                 process,
@@ -331,7 +331,7 @@ impl HwBackend {
                 stats.clone(),
             )?],
             Mode::Dante | Mode::DanteUsb => vec![dante::start(
-                *self,
+                self,
                 cfg,
                 rt,
                 process,
