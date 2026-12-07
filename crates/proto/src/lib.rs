@@ -18,6 +18,32 @@ pub mod link;
 pub use codec::{Codec, Msg};
 pub use link::{Coalescer, LinkStats, Session};
 
+use std::sync::atomic::AtomicU8;
+use std::sync::Mutex;
+
+/// Shared between the control link and the media streams of one side.
+#[derive(Debug)]
+pub struct MediaCtl {
+    /// Media key of the current session (None = link down).
+    pub key: Mutex<Option<[u8; 32]>>,
+    /// Site: input channels (0-based) the remote asked to hear. Remote: soloed on the X32.
+    pub solo: Mutex<Vec<u8>>,
+    /// Bandwidth mode code (`media::mode::Mode::code`), `MODE_UNKNOWN` before the first.
+    pub mode: AtomicU8,
+}
+
+pub const MODE_UNKNOWN: u8 = 255;
+
+impl Default for MediaCtl {
+    fn default() -> Self {
+        Self {
+            key: Mutex::new(None),
+            solo: Mutex::new(Vec::new()),
+            mode: AtomicU8::new(MODE_UNKNOWN),
+        }
+    }
+}
+
 /// Protocol version. Both sides must match.
 pub const VERSION: u16 = 1;
 /// Default TCP port of the control channel (site listens).

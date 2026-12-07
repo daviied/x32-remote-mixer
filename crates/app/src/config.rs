@@ -94,7 +94,44 @@ pub struct Config {
     pub audio: AudioConfig,
     pub control: ControlConfig,
     pub link: LinkConfig,
+    pub media: MediaConfig,
     pub web: WebConfig,
+}
+
+/// Monitor media (site -> remote). See README "Bandwidth modes".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaConfig {
+    /// "auto", "high", "medium", "low" (site; manual always overrides Auto).
+    pub bandwidth: media::mode::Selection,
+    /// Expected packet loss for Opus in-band FEC, percent.
+    pub fec_loss_pct: u8,
+    /// Channels that can go to the remote (X-USB card: 32).
+    pub max_channels: usize,
+    /// Remote: X-USB ALSA device, for example "hw:X32". Empty = control only.
+    pub card_device: String,
+    pub card_channels: usize,
+    /// Remote: the X32 sample rate (44100 or 48000).
+    pub card_rate: u32,
+    /// Remote: program mix on two card channels (1-based), for example [31, 32]. Empty = off.
+    pub program_channels: Vec<usize>,
+    /// The mode table. Every value can be changed.
+    pub modes: media::mode::ModeTable,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            bandwidth: media::mode::Selection::Auto,
+            fec_loss_pct: 5,
+            max_channels: 32,
+            card_device: String::new(),
+            card_channels: 32,
+            card_rate: 48_000,
+            program_channels: Vec::new(),
+            modes: media::mode::ModeTable::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -246,6 +283,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             control: ControlConfig::default(),
             link: LinkConfig::default(),
+            media: MediaConfig::default(),
             web: WebConfig::default(),
         }
     }
@@ -482,6 +520,34 @@ impl Config {
                 is_private(bind.ip()) && !bind.ip().is_unspecified(),
                 "link.transport = \"lan\" needs link.bind on a private LAN address (got {})",
                 bind.ip()
+            );
+        }
+        let m = &self.media;
+        anyhow::ensure!(m.fec_loss_pct <= 50, "media.fec_loss_pct must be 0..=50");
+        anyhow::ensure!(
+            (1..=64).contains(&m.card_channels),
+            "media.card_channels must be 1..=64"
+        );
+        anyhow::ensure!(
+            m.card_rate == 44_100 || m.card_rate == 48_000,
+            "media.card_rate must be 44100 or 48000"
+        );
+        anyhow::ensure!(
+            m.program_channels.is_empty()
+                || (m.program_channels.len() == 2
+                    && m.program_channels
+                        .iter()
+                        .all(|&c| c >= 1 && c <= m.card_channels)),
+            "media.program_channels must be empty or two card channels (1-based)"
+        );
+        for (name, t) in [
+            ("high", &m.modes.high),
+            ("medium", &m.modes.medium),
+            ("low", &m.modes.low),
+        ] {
+            anyhow::ensure!(
+                (20..=2000).contains(&t.jitter_ms) && t.meter_hz <= 50 && t.program_kbps >= 6,
+                "media.modes.{name}: jitter_ms 20..=2000, meter_hz 0..=50, program_kbps 6 or more"
             );
         }
         if self.link.transport == Transport::Lan && !self.link.peer.is_empty() {

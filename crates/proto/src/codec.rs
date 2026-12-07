@@ -55,7 +55,7 @@ pub enum Msg {
     SoloRequest {
         channels: Vec<u8>,
     },
-    /// Bandwidth mode: 0 auto, 1 high, 2 medium, 3 low.
+    /// Bandwidth mode now in use (site -> remote): 0 low, 1 medium, 2 high.
     Mode {
         mode: u8,
     },
@@ -285,6 +285,11 @@ pub fn hello_key(psk: &str) -> [u8; 32] {
 /// Session key from both hello nonces.
 pub fn session_key(psk: &str, site: &[u8; 16], remote: &[u8; 16]) -> [u8; 32] {
     mac(psk.as_bytes(), &[b"x32rm-session", site, remote])
+}
+
+/// UDP media key for one session.
+pub fn media_key(session: &[u8; 32]) -> [u8; 32] {
+    mac(session, &[b"x32rm-media"])
 }
 
 /// Frame codec for one connection: own send sequence, last receive sequence, current keys.

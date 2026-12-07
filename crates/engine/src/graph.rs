@@ -176,6 +176,9 @@ pub struct MeterFrame {
     pub main_gr: f32,
     /// Monitor (solo) L, R.
     pub solo: [f32; 2],
+    /// Device input before trim: peak and mean square over the meter period (meter proxy).
+    pub raw_peak: [f32; MAX_INPUTS],
+    pub raw_ms: [f32; MAX_INPUTS],
 }
 
 impl Default for MeterFrame {
@@ -192,6 +195,8 @@ impl Default for MeterFrame {
             mono: 0.0,
             main_gr: 0.0,
             solo: [0.0; 2],
+            raw_peak: [0.0; MAX_INPUTS],
+            raw_ms: [0.0; MAX_INPUTS],
         }
     }
 }
@@ -200,7 +205,23 @@ impl Default for MeterFrame {
 pub struct Control {
     pub params: Producer<Param>,
     pub meters: Consumer<MeterFrame>,
+    pub media: MediaTap,
 }
+
+/// Raw input and main L/R audio for the remote monitor streams. Off until `on` is set.
+/// Each block is `channels` planar runs of `block` samples: inputs 1..N, then main L, R.
+pub struct MediaTap {
+    pub audio: Consumer<f32>,
+    pub on: Arc<AtomicBool>,
+    /// Blocks not written because the reader was behind.
+    pub drops: Arc<AtomicU64>,
+    pub channels: usize,
+    pub block: usize,
+    pub rate: u32,
+}
+
+/// Tap ring size in seconds.
+const MEDIA_RING_S: f32 = 0.25;
 
 /// Worker threads for the input strips (`[audio.workers]`).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -328,6 +349,10 @@ pub struct Graph {
     meter: MeterFrame,
     meter_blocks: u32,
     meter_count: u32,
+    raw_ss: [f32; MAX_INPUTS],
+    media: Producer<f32>,
+    media_on: Arc<AtomicBool>,
+    media_drops: Arc<AtomicU64>,
     /// Blocks where a worker was late (more than 4 block periods).
     pub late: u64,
 }
@@ -350,6 +375,11 @@ impl Graph {
         let (ptx, prx) = RingBuffer::new(PARAM_QUEUE);
         let (mtx_tx, mtx_rx) = RingBuffer::new(METER_QUEUE);
         let n = profile.inputs();
+        let media_ch = n + 2;
+        let media_blocks = ((fs as f32 * MEDIA_RING_S) as usize / block).max(4);
+        let (media_tx, media_rx) = RingBuffer::new(media_blocks * media_ch * block);
+        let media_on = Arc::new(AtomicBool::new(false));
+        let media_drops = Arc::new(AtomicU64::new(0));
         let nb = (w.threads + 1).min(n);
         let mut banks = Vec::with_capacity(nb);
         let mut map = Vec::with_capacity(n);
@@ -424,6 +454,10 @@ impl Graph {
             meter: MeterFrame::default(),
             meter_blocks: (fs / (METER_HZ * block as u32)).max(1),
             meter_count: 0,
+            raw_ss: [0.0; MAX_INPUTS],
+            media: media_tx,
+            media_on: media_on.clone(),
+            media_drops: media_drops.clone(),
             late: 0,
         };
         (
@@ -431,6 +465,14 @@ impl Graph {
             Control {
                 params: ptx,
                 meters: mtx_rx,
+                media: MediaTap {
+                    audio: media_rx,
+                    on: media_on,
+                    drops: media_drops,
+                    channels: media_ch,
+                    block,
+                    rate: fs,
+                },
             },
         )
     }
@@ -742,6 +784,15 @@ impl AudioProcess for Graph {
         }
         let b = self.block;
         debug_assert_eq!(input.frames(), b);
+        for i in 0..input.channels().min(MAX_INPUTS) {
+            let x = input.channel(i);
+            let mut ss = 0.0f32;
+            for &v in x {
+                ss += v * v;
+            }
+            self.raw_ss[i] += ss;
+            self.meter.raw_peak[i] = self.meter.raw_peak[i].max(peak(x));
+        }
         self.run_banks(&input);
         self.mtx_sum.fill(0.0);
         self.osc_into();
@@ -908,13 +959,50 @@ impl AudioProcess for Graph {
             }
         }
 
+        self.media_out(&input);
+
         self.meter_count += 1;
         if self.meter_count >= self.meter_blocks {
+            let n = (self.meter_count as usize * b) as f32;
+            for (ms, ss) in self.meter.raw_ms.iter_mut().zip(self.raw_ss.iter_mut()) {
+                *ms = std::mem::take(ss) / n;
+            }
             self.meter_count = 0;
             // A full queue drops the frame; the reader is behind.
             let _ = self.meters.push(self.meter);
             self.meter = MeterFrame::default();
         }
+    }
+}
+
+impl Graph {
+    /// Writes this block to the media tap (whole blocks only; a full ring drops the block).
+    fn media_out(&mut self, input: &AudioBuf<'_>) {
+        if !self.media_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let b = self.block;
+        let n_in = self.profile.inputs();
+        let total = (n_in + 2) * b;
+        let Ok(chunk) = self.media.write_chunk_uninit(total) else {
+            self.media_drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let ins = (0..n_in).flat_map(|i| {
+            let s: &[f32] = if i < input.channels() {
+                input.channel(i)
+            } else {
+                &[]
+            };
+            s.iter()
+                .copied()
+                .chain(std::iter::repeat_n(0.0, b - s.len()))
+        });
+        let main = self.main_st.post(0)[..b]
+            .iter()
+            .chain(self.main_st.post(1)[..b].iter())
+            .copied();
+        chunk.fill_from_iter(ins.chain(main));
     }
 }
 

@@ -18,6 +18,12 @@ pub struct Status {
     pub link: Arc<proto::LinkStats>,
     /// Remote role only.
     pub bridge: Option<Arc<bridge::BridgeStats>>,
+    pub media_site: Option<(Arc<media::site::MediaStats>, Arc<proto::MediaCtl>)>,
+    pub media_remote: Option<(Arc<media::remote::RxStats>, Arc<proto::MediaCtl>)>,
+}
+
+fn mode_name(code: u8) -> Option<&'static str> {
+    media::mode::Mode::from_code(code).map(|m| m.as_str())
 }
 
 fn cpu_temp_c() -> Option<f64> {
@@ -68,8 +74,37 @@ impl web::StatusSource for Status {
                 "rx_bytes": self.link.rx_bytes.load(Relaxed),
                 "sessions": self.link.sessions.load(Relaxed),
                 "error": self.link.last_error.lock().unwrap().clone(),
-                "loss_pct": null, "bitrate_kbps": null, "bandwidth_mode": null,
+                "loss_pct": self.media_site.as_ref().map(|(m, _)| m.loss_x100.load(Relaxed) as f64 / 100.0),
+                "bitrate_kbps": self.media_site.as_ref().map(|(m, _)| m.sent_bps.load(Relaxed) as f64 / 1000.0),
+                "bandwidth_mode": self.media_site.as_ref().map(|(_, c)| c)
+                    .or(self.media_remote.as_ref().map(|(_, c)| c))
+                    .and_then(|c| mode_name(c.mode.load(Relaxed))),
             },
+            "media": self.media_site.as_ref().map(|(m, c)| json!({
+                "selection": format!("{:?}", self.cfg.media.bandwidth).to_lowercase(),
+                "mode": mode_name(c.mode.load(Relaxed)),
+                "peer": m.peer.lock().unwrap().clone(),
+                "sent_kbps": m.sent_bps.load(Relaxed) as f64 / 1000.0,
+                "received_kbps": m.recv_bps.load(Relaxed) as f64 / 1000.0,
+                "loss_pct": m.loss_x100.load(Relaxed) as f64 / 100.0,
+                "jitter_ms": m.jitter_us.load(Relaxed) as f64 / 1000.0,
+                "capacity_kbps": m.capacity_kbps.load(Relaxed),
+                "probing": m.probing.load(Relaxed),
+                "streams": m.streams.load(Relaxed),
+                "solo": c.solo.lock().unwrap().iter().map(|&x| x + 1).collect::<Vec<_>>(),
+                "log": m.log.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
+            })).or_else(|| self.media_remote.as_ref().map(|(r, c)| json!({
+                "mode": mode_name(c.mode.load(Relaxed)),
+                "packets": r.packets.load(Relaxed),
+                "lost": r.lost.load(Relaxed),
+                "late": r.late.load(Relaxed),
+                "concealed": r.concealed.load(Relaxed),
+                "underruns": r.underruns.load(Relaxed),
+                "jitter_ms": r.jitter_us.load(Relaxed) as f64 / 1000.0,
+                "audio_streams": r.streams.load(Relaxed),
+                "meters": r.meters_fresh.load(Relaxed),
+                "card_device": self.cfg.media.card_device,
+            }))),
             "x32": self.bridge.as_ref().map(|b| json!({
                 "address": self.cfg.link.x32,
                 "up": b.x32_up.load(Relaxed),

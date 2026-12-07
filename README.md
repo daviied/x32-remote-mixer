@@ -21,7 +21,8 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | 4 | X32 DSP: strips, buses, matrices, main, solo, oscillator, worker threads, render tests | done; real-X32 curve check open |
 | 5 | `dante`, `usb`, `dante_usb` backends through dc-core | done (CI builds on Linux); Pi 5 test open |
 | 6 | Remote role: control link (site <-> remote) and X32 sync bridge | done; real X32 + WireGuard test open |
-| 7–11 | Media, web UI, FX, SQ mode, hardening | open |
+| 7 | Monitor media: Opus streams, meter proxy, jitter buffer, bandwidth modes + Auto | code done, loopback-tested; real-link and `tc netem` tests open |
+| 8–11 | Web UI, FX, SQ mode, hardening | open |
 
 ## X32 mode (X32-Edit, Mixing Station)
 
@@ -90,6 +91,39 @@ x32 = "192.168.1.50:10023"
 
 Set `X32RM_LINK_PSK` in `/etc/x32rm/x32rm.env` on both machines (same value).
 
+## Monitor media and bandwidth modes (Phase 7)
+
+The site sends monitor media to the remote over UDP (same port number as the control link). Every packet has an 8-byte HMAC tag with a key from the control-link session.
+
+- **Program mix:** main L/R, Opus stereo, all modes.
+- **Real channels (High):** the raw inputs (before trim), Opus mono, into X-USB card channels 1–32. The X32 then meters, solos and processes them with the synced settings.
+- **Meter proxy (Medium, Low):** pink noise per card channel, with the RMS and peak of the engine's raw input meters. The X32 meters and its own gate/compressor GR then read about right.
+- **Solo (Medium, Low):** when a channel is soloed on the X32 (`/-stat/solosw`), the remote asks the site for that channel's real audio. It replaces the proxy on that card channel.
+- **Control only:** with no `media.card_device` the remote still receives (statistics stay right) but plays nothing.
+- Jitter buffer per stream, Opus in-band FEC and loss concealment, late packets dropped.
+
+| | High | Medium | Low |
+|---|---|---|---|
+| Channel audio | all, Opus 96 kbit/s | none (proxy) | none (proxy) |
+| Meters | – | 30 Hz | 10 Hz |
+| Solo channels | any | 2 × 64 kbit/s | 1 × 32 kbit/s |
+| Program | 160 kbit/s | 128 kbit/s | 64 kbit/s |
+| Jitter buffer | 200 ms | 300 ms | 500 ms |
+| Upload, 32 ch (with packet overhead) | ~4.3 Mbit/s | ~330 kbit/s | ~130 kbit/s |
+
+The spec's figures (~3.3 Mbit/s, ~280, ~110 kbit/s) leave out packet headers. Each stream sends 50 packets/s; IP, UDP, WireGuard and the media header add about 33 kbit/s per stream.
+
+**Auto:** selects the highest mode that needs less than 70 % of the measured upload, with loss below 2 %. It goes down after 5 s of bad reports and up only after 60 s of good ones; going up needs a probe (padding packets at the next mode's rate, at most 10 s, at most one per 5 min) when the upload is not already known. `[media] bandwidth = "high" | "medium" | "low"` overrides Auto. Decisions show in `/api/status` → `media.log`.
+
+Remote config for monitor audio:
+
+```toml
+[media]
+card_device = "hw:X32"        # X-USB card (aplay -l). Empty = control only
+card_rate = 48000             # the X32 sample rate
+program_channels = []         # or two card channels, e.g. [31, 32]
+```
+
 ## I/O profiles
 
 | `audio.io_profile` | Inputs | Dante outputs |
@@ -102,14 +136,14 @@ The last two outputs always carry the solo bus (monitor) L/R. With no channel so
 
 ## Build
 
-Rust 1.87 or later.
+Rust 1.87 or later. On Linux also: `sudo apt install libasound2-dev libopus-dev pkg-config` (runtime: `libasound2`, `libopus0`).
 
 ```sh
 cargo build --release          # target/release/x32rm
 cargo test --workspace
 ```
 
-Windows and macOS build for development only (`sim` backend). The site and remote roles run on Linux.
+Windows and macOS build for development only (`sim` backend, PCM16 instead of Opus). The site and remote roles run on Linux.
 
 ## Run (development, sim backend)
 
@@ -164,6 +198,12 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | `link.x32` | empty | Remote: the real X32, for example `192.168.1.50:10023` |
 | `link.exclude` | built-in list | Remote: paths that never sync (`*` = one segment, `**` = the rest). Default: channel sources, routing, headamps, outputs, `/-prefs`, `/-usb`, `/-stat`, `/-show`, `/-action`. |
 | `link.name` | `x32rm` | Name shown to the other side |
+| `media.bandwidth` | `auto` | Site: `auto`, `high`, `medium`, `low` |
+| `media.fec_loss_pct` | `5` | Opus in-band FEC tuning |
+| `media.max_channels` | `32` | Channels that can go to the remote card |
+| `media.card_device`, `.card_channels`, `.card_rate` | empty, 32, 48000 | Remote: X-USB output |
+| `media.program_channels` | `[]` | Remote: program mix on two card channels (1-based) |
+| `media.modes.high/medium/low.*` | see table | `channel_audio`, `channel_kbps`, `meter_hz`, `solo_channels`, `solo_kbps`, `program_kbps`, `jitter_ms` |
 
 Secrets never go in the repo. On a Pi, put them in `/etc/x32rm/x32rm.env` (mode 0600). See [system/x32rm.env.example](system/x32rm.env.example).
 
@@ -194,5 +234,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now x32rm
 | Status shows `backend Dante comes in Phase 5` | Use `audio.backend = "sim"` until Phase 5. |
 | Status `link.error`: `parameter tree differs` | Site and remote run different x32rm versions. Install the same version on both. |
 | `link.error`: MAC or hello errors | `X32RM_LINK_PSK` differs between site and remote. |
+| Remote: `media.audio_streams` 0 and `media.meters` false | UDP from the site does not arrive. The site sends to the address the remote's hello packets come from; check WireGuard `AllowedIPs` on both peers. |
+| Remote: playback errors on `hw:...` | Check the device with `aplay -l`; the X32 must be in USB card mode; `media.card_rate` must match the X32 rate. |
 | Remote: `x32.up` false | Check `link.x32` (IP and port 10023) and that the X32 is on the same LAN. |
 | `SCHED_FIFO …: Operation not permitted` | The service needs `LimitRTPRIO` (in the unit file), or set `audio.rt.priority = 0`. |

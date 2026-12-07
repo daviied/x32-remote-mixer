@@ -6,3 +6,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+dsp.workspace = true
+proto.workspace = true
+rtrb.workspace = true
+
+# libopus (BSD-3-Clause) through the `opus` crate (MIT/Apache-2.0). Linux only: site and
+# remote run on Linux. Other targets use the PCM16 codec (tests, sim).
+[target.'cfg(target_os = "linux")'.dependencies]
+opus = "0.3"

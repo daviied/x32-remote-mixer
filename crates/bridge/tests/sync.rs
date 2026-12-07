@@ -10,7 +10,7 @@ use engine::link::SiteLinkConfig;
 use engine::x32server::{ClientList, Server, X32ServerConfig};
 use model::scene::Library;
 use model::{Mixer, Origin, Shared};
-use proto::LinkStats;
+use proto::{LinkStats, MediaCtl};
 use x32osc::Value;
 
 fn free_port() -> u16 {
@@ -56,6 +56,7 @@ async fn sync_both_ways_with_policy_and_excludes() {
     set(&site, "/ch/01/config/source", Value::I(1), Origin::Local);
     set(&x32, "/ch/01/config/source", Value::I(5), Origin::Local);
 
+    let (site_ctl, remote_ctl) = (Arc::new(MediaCtl::default()), Arc::new(MediaCtl::default()));
     let osc_port = free_port();
     let x32_addr: SocketAddr = ([127, 0, 0, 1], osc_port).into();
     let srv = Server::new(
@@ -84,6 +85,7 @@ async fn sync_both_ways_with_policy_and_excludes() {
         },
         site.clone(),
         Arc::new(LinkStats::default()),
+        site_ctl.clone(),
         stop_rx.clone(),
     ));
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -98,6 +100,7 @@ async fn sync_both_ways_with_policy_and_excludes() {
             exclude: Exclude::default_list(),
         },
         stats.clone(),
+        remote_ctl.clone(),
         stop_rx.clone(),
     ));
 
@@ -145,6 +148,22 @@ async fn sync_both_ways_with_policy_and_excludes() {
     })
     .await;
     assert_ne!(get(&site, "/-show/prepos/current"), Value::I(3));
+
+    // Media control: same key on both sides, solo on the X32 reaches the site, mode reaches
+    // the remote.
+    let k = *site_ctl.key.lock().unwrap();
+    assert!(k.is_some());
+    assert_eq!(k, *remote_ctl.key.lock().unwrap());
+    set(&x32, "/-stat/solosw/05", Value::I(1), Origin::Local);
+    wait("solo request at the site", || {
+        *site_ctl.solo.lock().unwrap() == vec![4u8]
+    })
+    .await;
+    site_ctl.mode.store(2, std::sync::atomic::Ordering::Relaxed);
+    wait("mode at the remote", || {
+        remote_ctl.mode.load(std::sync::atomic::Ordering::Relaxed) == 2
+    })
+    .await;
 
     // Echo check: things stay quiet (no loop) after a burst.
     for i in 0..50 {

@@ -25,6 +25,9 @@ pub struct Site {
     pub stream: Option<Box<dyn RunningStream>>,
     pub audio_error: Option<String>,
     pub link: Arc<proto::LinkStats>,
+    pub media_ctl: Arc<proto::MediaCtl>,
+    pub media: Arc<media::site::MediaStats>,
+    media_stop: Arc<std::sync::atomic::AtomicBool>,
     control: Option<Control>,
     state_path: PathBuf,
 }
@@ -113,6 +116,9 @@ impl Site {
             stream,
             audio_error,
             link: Arc::default(),
+            media_ctl: Arc::default(),
+            media: Arc::default(),
+            media_stop: Arc::default(),
             control,
             state_path,
         })
@@ -121,9 +127,16 @@ impl Site {
     /// Starts the async tasks. Call inside the tokio runtime.
     pub fn spawn(&mut self, cfg: &Config, shutdown: tokio::sync::watch::Receiver<bool>) {
         if let Some(control) = self.control.take() {
+            let Control {
+                params,
+                meters: meter_rx,
+                media: tap,
+            } = control;
+            self.start_media(cfg, tap);
             tokio::spawn(bind_task(
                 self.mixer.clone(),
-                control,
+                params,
+                meter_rx,
                 cfg.audio.io_profile.inputs(),
                 self.meters.clone(),
             ));
@@ -143,8 +156,9 @@ impl Site {
                 name: cfg.link.name.clone(),
             };
             let (m, st, sd) = (self.mixer.clone(), self.link.clone(), shutdown.clone());
+            let ctl = self.media_ctl.clone();
             tokio::spawn(async move {
-                if let Err(e) = engine::link::run(lc, m, st, sd).await {
+                if let Err(e) = engine::link::run(lc, m, st, ctl, sd).await {
                     log::error!("{e:#}");
                 }
             });
@@ -184,7 +198,50 @@ impl Site {
         }
     }
 
+    /// Monitor streams to the remote (needs the control link for the key).
+    fn start_media(&mut self, cfg: &Config, tap: engine::graph::MediaTap) {
+        if cfg.link.psk.is_empty() {
+            return;
+        }
+        let m = &cfg.media;
+        let sc = media::site::SiteConfig {
+            bind: cfg.link.bind.parse().expect("validated"),
+            selection: m.bandwidth,
+            table: m.modes.clone(),
+            fec_loss_pct: m.fec_loss_pct,
+            max_channels: m.max_channels,
+        };
+        let n_in = tap.channels - 2;
+        let t = media::site::Tap {
+            audio: tap.audio,
+            on: tap.on,
+            channels: tap.channels,
+            block: tap.block,
+            rate: tap.rate,
+        };
+        let mf = self.meters.clone();
+        let meters: media::site::MeterFn = Box::new(move || {
+            let f = mf.lock().unwrap();
+            let p = f.raw_peak[..n_in].to_vec();
+            let r = f.raw_ms[..n_in].iter().map(|v| v.sqrt()).collect();
+            (p, r)
+        });
+        match media::site::spawn(
+            sc,
+            t,
+            meters,
+            self.media_ctl.clone(),
+            self.media.clone(),
+            self.media_stop.clone(),
+        ) {
+            Ok(_) => log::info!("media: monitor streams on udp {}", cfg.link.bind),
+            Err(e) => log::error!("media: {e:#}"),
+        }
+    }
+
     pub fn stop(self) {
+        self.media_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = persist::save_state(&self.mixer, &self.state_path) {
             log::error!("state save at exit: {e}");
         }
@@ -215,7 +272,8 @@ async fn push_all(p: &mut Producer<Param>, buf: &mut Vec<Param>) {
 /// Sends parameter changes to the audio thread and collects its meter frames.
 async fn bind_task(
     mixer: Shared,
-    mut control: Control,
+    mut params: Producer<Param>,
+    mut meter_rx: rtrb::Consumer<MeterFrame>,
     inputs: usize,
     meters: Arc<Mutex<MeterFrame>>,
 ) {
@@ -223,7 +281,7 @@ async fn bind_task(
     let mut rx = mixer.lock().unwrap().subscribe();
     let mut buf = Vec::new();
     binder.full(&mixer.lock().unwrap(), &mut buf);
-    push_all(&mut control.params, &mut buf).await;
+    push_all(&mut params, &mut buf).await;
     let mut iv = tokio::time::interval(Duration::from_millis(20));
     loop {
         tokio::select! {
@@ -233,11 +291,11 @@ async fn bind_task(
                     Err(RecvError::Lagged(_)) => binder.full(&mixer.lock().unwrap(), &mut buf),
                     Err(RecvError::Closed) => return,
                 }
-                push_all(&mut control.params, &mut buf).await;
+                push_all(&mut params, &mut buf).await;
             }
             _ = iv.tick() => {
                 let mut latest = None;
-                while let Ok(f) = control.meters.pop() {
+                while let Ok(f) = meter_rx.pop() {
                     latest = Some(f);
                 }
                 if let Some(f) = latest {

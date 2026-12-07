@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use x32osc::Value;
 
-use crate::codec::{hello_key, session_key, tree_hash, Codec, Role, MAX_FRAME};
+use crate::codec::{hello_key, media_key, session_key, tree_hash, Codec, Role, MAX_FRAME};
 use crate::{Msg, VERSION};
 
 pub const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -53,6 +53,8 @@ pub struct Session {
     pub tx: mpsc::Sender<Msg>,
     pub rx: mpsc::Receiver<Msg>,
     pub peer_name: String,
+    /// Key for the UDP media packets of this session.
+    pub media_key: [u8; 32],
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -217,6 +219,7 @@ pub async fn handshake(
         tx: app_tx,
         rx: app_rx,
         peer_name: pname,
+        media_key: media_key(&sk),
         tasks: [reader, writer],
     })
 }
@@ -297,6 +300,7 @@ mod tests {
         let (s, r) = pair("psk-123456", "psk-123456").await;
         let (mut s, mut r) = (s.unwrap(), r.unwrap());
         assert_eq!(s.peer_name, "remote");
+        assert_eq!(s.media_key, r.media_key);
         r.tx.send(Msg::Delta {
             id: 5,
             value: Value::F(0.5),

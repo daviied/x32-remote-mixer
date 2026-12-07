@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use model::{Origin, Shared};
 use proto::codec::Role;
 use proto::link::handshake;
-use proto::{Coalescer, LinkStats, Msg};
+use proto::{Coalescer, LinkStats, MediaCtl, Msg};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use x32osc::Value;
@@ -60,6 +60,7 @@ pub async fn run(
     cfg: SiteLinkConfig,
     mixer: Shared,
     stats: Arc<LinkStats>,
+    ctl: Arc<MediaCtl>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let l = TcpListener::bind(cfg.bind)
@@ -79,7 +80,7 @@ pub async fn run(
                         continue;
                     }
                 };
-                let (psk, name, m, st) = (cfg.psk.clone(), cfg.name.clone(), mixer.clone(), stats.clone());
+                let (psk, name, m, st, ctl) = (cfg.psk.clone(), cfg.name.clone(), mixer.clone(), stats.clone(), ctl.clone());
                 if let Some(t) = current.take() {
                     log::info!("link: new connection from {peer} replaces the old one");
                     t.abort();
@@ -88,7 +89,7 @@ pub async fn run(
                     match handshake(s, &psk, Role::Site, &name, st.clone()).await {
                         Ok(sess) => {
                             log::info!("link: remote \"{}\" connected from {peer}", sess.peer_name);
-                            serve(sess, m).await;
+                            serve(sess, m, ctl).await;
                             log::info!("link: remote disconnected");
                         }
                         Err(e) => {
@@ -107,7 +108,15 @@ pub async fn run(
     Ok(())
 }
 
-async fn serve(mut s: proto::Session, mixer: Shared) {
+async fn serve(mut s: proto::Session, mixer: Shared, ctl: Arc<MediaCtl>) {
+    *ctl.key.lock().unwrap() = Some(s.media_key);
+    serve_inner(&mut s, mixer, &ctl).await;
+    *ctl.key.lock().unwrap() = None;
+    ctl.solo.lock().unwrap().clear();
+}
+
+async fn serve_inner(s: &mut proto::Session, mixer: Shared, ctl: &MediaCtl) {
+    let mut sent_mode = proto::MODE_UNKNOWN;
     // Subscribe before the snapshot so no change falls between them.
     let mut sub = mixer.lock().unwrap().subscribe();
     if s.tx
@@ -134,6 +143,7 @@ async fn serve(mut s: proto::Session, mixer: Shared) {
                     log::info!("link: remote state taken (scene recall on the X32): {n} changes");
                 }
                 Some(Msg::Scene { kind, slot }) => log::info!("link: remote scene event {kind} slot {slot}"),
+                Some(Msg::SoloRequest { channels }) => *ctl.solo.lock().unwrap() = channels,
                 Some(_) => {}
             },
             c = sub.recv() => match c {
@@ -148,6 +158,13 @@ async fn serve(mut s: proto::Session, mixer: Shared) {
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = tick.tick() => {
+                let mode = ctl.mode.load(std::sync::atomic::Ordering::Relaxed);
+                if mode != sent_mode && mode != proto::MODE_UNKNOWN {
+                    sent_mode = mode;
+                    if s.tx.send(Msg::Mode { mode }).await.is_err() {
+                        return;
+                    }
+                }
                 for m in co.due(Instant::now()) {
                     if s.tx.send(m).await.is_err() {
                         return;

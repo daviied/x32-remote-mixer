@@ -27,6 +27,7 @@ rtrb.workspace = true
 web.workspace = true
 proto.workspace = true
 bridge.workspace = true
+media.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

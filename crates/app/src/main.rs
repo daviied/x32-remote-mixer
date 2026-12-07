@@ -217,6 +217,9 @@ fn run(cfg: Config) -> anyhow::Result<()> {
         Role::Remote => None,
     };
     let bridge_stats = Arc::new(bridge::BridgeStats::default());
+    let remote_ctl = Arc::new(proto::MediaCtl::default());
+    let rx_stats = Arc::new(media::remote::RxStats::default());
+    let media_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(s) = site.as_mut() {
         let _g = rt.enter();
         s.spawn(&cfg, sd_rx);
@@ -230,11 +233,20 @@ fn run(cfg: Config) -> anyhow::Result<()> {
             exclude: l.exclude_list(),
         };
         let st = bridge_stats.clone();
+        let ctl = remote_ctl.clone();
         rt.spawn(async move {
-            if let Err(e) = bridge::run(bc, st, sd_rx).await {
+            if let Err(e) = bridge::run(bc, st, ctl, sd_rx).await {
                 log::error!("bridge: {e:#}");
             }
         });
+        if let Err(e) = start_remote_media(
+            &cfg,
+            remote_ctl.clone(),
+            rx_stats.clone(),
+            media_stop.clone(),
+        ) {
+            log::error!("media: {e:#}; control sync goes on without monitor audio");
+        }
     }
     let status = Arc::new(status::Status {
         started: Instant::now(),
@@ -247,17 +259,64 @@ fn run(cfg: Config) -> anyhow::Result<()> {
             .as_ref()
             .map_or_else(|| bridge_stats.link.clone(), |s| s.link.clone()),
         bridge: site.is_none().then(|| bridge_stats.clone()),
+        media_site: site
+            .as_ref()
+            .map(|s| (s.media.clone(), s.media_ctl.clone())),
+        media_remote: site
+            .is_none()
+            .then(|| (rx_stats.clone(), remote_ctl.clone())),
         cfg,
     });
 
     let r = rt.block_on(web::serve(web_cfg, status, shutdown_signal()));
     let _ = sd_tx.send(true);
+    media_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(s) = site {
         s.stop();
     }
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
     log::info!("stopped");
     r
+}
+
+/// Remote: media receiver and card output (or a null output for control only).
+fn start_remote_media(
+    cfg: &Config,
+    ctl: Arc<proto::MediaCtl>,
+    stats: Arc<media::remote::RxStats>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
+    use std::net::ToSocketAddrs;
+    let m = &cfg.media;
+    let site = cfg
+        .link
+        .peer
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("link.peer {:?}: no address", cfg.link.peer))?;
+    let rc = media::remote::RemoteConfig {
+        site,
+        table: m.modes.clone(),
+        card_channels: m.card_channels,
+        card_rate: m.card_rate,
+        program_on_card: (m.program_channels.len() == 2)
+            .then(|| [m.program_channels[0] - 1, m.program_channels[1] - 1]),
+    };
+    let (mut mix, _h) = media::remote::spawn(rc, ctl, stats, stop.clone())?;
+    let pc = audio::playback::PlaybackConfig {
+        device: m.card_device.clone(),
+        rate: m.card_rate,
+        channels: m.card_channels,
+        period: 240,
+        periods: 4,
+    };
+    if m.card_device.is_empty() {
+        log::info!(
+            "media: no media.card_device; control only (monitor audio is received and dropped)"
+        );
+    }
+    audio::playback::start(pc, Box::new(move |b, f| mix.render_card(b, f)), stop)?;
+    Ok(())
 }
 
 async fn shutdown_signal() {

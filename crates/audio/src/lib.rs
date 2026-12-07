@@ -5,6 +5,7 @@
 
 pub mod buffer;
 pub mod hw;
+pub mod playback;
 pub mod rt;
 pub mod sim;
 pub mod stats;

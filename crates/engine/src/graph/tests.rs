@@ -375,3 +375,40 @@ fn workers_give_the_same_result() {
         assert!((u - v).abs() < 1e-5);
     }
 }
+
+#[test]
+fn media_tap_carries_inputs_main_and_raw_meters() {
+    let p = IoProfile::In32Out8;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    let x = dc(p, 2, 0.5);
+    run(&mut g, &x, 1);
+    assert_eq!(c.media.audio.slots(), 0, "off by default");
+    c.media.on.store(true, std::sync::atomic::Ordering::Relaxed);
+    run(&mut g, &x, 2);
+    let ch = c.media.channels;
+    assert_eq!(ch, 34);
+    assert_eq!(c.media.audio.slots(), 2 * ch * B);
+    let r = c.media.audio.read_chunk(ch * B).unwrap();
+    let (a, b) = r.as_slices();
+    let v: Vec<f32> = a.iter().chain(b).copied().collect();
+    r.commit_all();
+    assert_eq!(v[2 * B + 5], 0.5);
+    assert_eq!(v[B + 5], 0.0);
+    // Main L: input 3 at center pan, 0 dB fader default? Only check it is the main output.
+    let main_l = v[32 * B + B - 1];
+    let out = run(&mut g, &x, 1);
+    assert!((main_l - out_ch(&out, 0)).abs() < 1e-6);
+    // Raw meters: peak 0.5, mean square 0.25.
+    let mut f = None;
+    while let Ok(m) = c.meters.pop() {
+        f = Some(m);
+    }
+    run(&mut g, &x, 40);
+    while let Ok(m) = c.meters.pop() {
+        f = Some(m);
+    }
+    let f = f.expect("meter frame");
+    assert_eq!(f.raw_peak[2], 0.5);
+    assert!((f.raw_ms[2] - 0.25).abs() < 1e-6);
+    assert_eq!(f.raw_ms[0], 0.0);
+}

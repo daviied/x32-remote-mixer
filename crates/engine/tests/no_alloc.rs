@@ -39,6 +39,7 @@ fn check(workers: usize) {
     let mut output = vec![0.0f32; p.outputs() * b];
     // Full feature set first (the setup itself may allocate on this thread).
     engine::bench::setup(p, &mut c, &mut g, b);
+    c.media.on.store(true, Ordering::SeqCst);
 
     ARMED.store(true, Ordering::SeqCst);
     for k in 0..2000u32 {
@@ -92,6 +93,13 @@ fn check(workers: usize) {
             AudioBufMut::new(&mut output, p.outputs(), b),
         );
         while c.meters.pop().is_ok() {}
+        // Read the media tap only on some blocks, so the full-ring path runs too.
+        if k % 3 == 0 {
+            let n = c.media.audio.slots();
+            if let Ok(r) = c.media.audio.read_chunk(n) {
+                r.commit_all();
+            }
+        }
     }
     ARMED.store(false, Ordering::SeqCst);
 }

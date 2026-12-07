@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use model::{Mixer, Origin};
 use proto::codec::Role;
 use proto::link::handshake;
-use proto::{Coalescer, LinkStats, Msg, Session};
+use proto::{Coalescer, LinkStats, MediaCtl, Msg, Session};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use x32osc::{Arg, Message, ParamId, Value};
@@ -79,6 +79,9 @@ struct State {
     read_started: Instant,
     last_node: Instant,
     last_x32: Option<Instant>,
+    ctl: Arc<MediaCtl>,
+    /// X32 solo switches changed: tell the site which channels to send.
+    solo_dirty: bool,
 }
 
 impl State {
@@ -190,6 +193,9 @@ impl State {
                     return;
                 };
                 self.x32.set(id, v.clone(), Origin::Osc(0));
+                if path.starts_with("/-stat/solosw/") {
+                    self.solo_dirty = true;
+                }
                 if self.excluded[id as usize] || self.read != Read::Idle {
                     return;
                 }
@@ -230,8 +236,23 @@ impl State {
                     self.send_x32(id, &value);
                 }
             }
+            Msg::Mode { mode } => {
+                self.ctl.mode.store(mode, Ordering::Relaxed);
+            }
             _ => {}
         }
+    }
+
+    /// Input channels (0-based) soloed on the X32: /-stat/solosw/01..32.
+    fn soloed(&self) -> Vec<u8> {
+        let t = self.x32.tree();
+        (1..=32u8)
+            .filter(|n| {
+                t.param(&format!("/-stat/solosw/{n:02}"))
+                    .is_some_and(|id| self.x32.get(id).as_i32() != 0)
+            })
+            .map(|n| n - 1)
+            .collect()
     }
 }
 
@@ -251,6 +272,7 @@ async fn connect(
 pub async fn run(
     cfg: BridgeConfig,
     stats: Arc<BridgeStats>,
+    ctl: Arc<MediaCtl>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let sock = UdpSocket::bind(if cfg.x32.is_ipv4() {
@@ -283,6 +305,8 @@ pub async fn run(
         read_started: Instant::now(),
         last_node: Instant::now(),
         last_x32: None,
+        ctl,
+        solo_dirty: false,
     };
     let (conn_tx, mut conn_rx) = mpsc::channel::<anyhow::Result<Session>>(1);
     let mut connecting = false;
@@ -308,6 +332,7 @@ pub async fn run(
                 None => {
                     log::info!("bridge: site link down");
                     st.session = None;
+                    *st.ctl.key.lock().unwrap() = None;
                     st.site_synced = false;
                     next_connect = Instant::now() + backoff;
                 }
@@ -317,7 +342,9 @@ pub async fn run(
                 match r {
                     Some(Ok(s)) => {
                         log::info!("bridge: site link up ({})", s.peer_name);
+                        *st.ctl.key.lock().unwrap() = Some(s.media_key);
                         st.session = Some(s);
+                        st.solo_dirty = true;
                         backoff = Duration::from_secs(1);
                     }
                     Some(Err(e)) => {
@@ -369,6 +396,15 @@ pub async fn run(
                     let Some(m) = st.out.pop_front() else { break };
                     if sock.send(&m.encode()).await.is_ok() {
                         stats.x32_tx.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // Solo on the X32: the site sends those channels' real audio.
+                if st.solo_dirty {
+                    if let Some(s) = &st.session {
+                        st.solo_dirty = false;
+                        let channels = st.soloed();
+                        *st.ctl.solo.lock().unwrap() = channels.clone();
+                        let _ = s.tx.try_send(Msg::SoloRequest { channels });
                     }
                 }
                 // Changes to the site (coalesced, 30 Hz per parameter).
