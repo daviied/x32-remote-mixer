@@ -288,14 +288,14 @@ impl AudioBackend for HwBackend {
             );
         }
         #[cfg(target_os = "linux")]
-        self.start_linux(cfg, rt, process)
+        (*self).start_linux(cfg, rt, process)
     }
 }
 
 impl HwBackend {
     #[cfg(target_os = "linux")]
     fn start_linux(
-        self: Box<Self>,
+        self,
         cfg: StreamConfig,
         rt: RtConfig,
         process: Box<dyn AudioProcess>,

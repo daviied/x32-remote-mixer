@@ -687,8 +687,8 @@ impl Graph {
             let limit =
                 Duration::from_nanos(4 * self.block as u64 * 1_000_000_000 / self.fs as u64);
             let mut late = false;
-            for k in 1..nb {
-                while self.sh.done[k].load(Ordering::Acquire) != g {
+            for d in &self.sh.done[1..] {
+                while d.load(Ordering::Acquire) != g {
                     if !late && t0.elapsed() > limit {
                         late = true;
                     }
