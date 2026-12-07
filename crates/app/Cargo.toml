@@ -21,6 +21,8 @@ clap.workspace = true
 tokio.workspace = true
 audio.workspace = true
 engine.workspace = true
+model.workspace = true
+rtrb.workspace = true
 web.workspace = true
 
 [dev-dependencies]

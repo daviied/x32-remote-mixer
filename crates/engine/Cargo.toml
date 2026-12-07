@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-description = "Site role: DSP graph, parameter and meter queues, output routing, bench."
+description = "Site role: DSP graph, parameter binding, X32 OSC server, bench."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,10 +8,15 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+log.workspace = true
 serde.workspace = true
 rtrb.workspace = true
+tokio.workspace = true
 dsp.workspace = true
 audio.workspace = true
+model.workspace = true
+x32osc.workspace = true
 
 [dev-dependencies]
 toml.workspace = true
+tempfile.workspace = true

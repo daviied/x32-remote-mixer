@@ -119,6 +119,32 @@ pub struct AudioConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ControlConfig {
     pub mode: ControlMode,
+    pub x32: X32Config,
+}
+
+/// X32 mode (X32-Edit, Mixing Station).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct X32Config {
+    /// UDP address. The X32 port is 10023; X32-Edit discovery needs 0.0.0.0 (broadcast).
+    pub bind: SocketAddr,
+    /// Console name shown in discovery.
+    pub name: String,
+    /// Model shown in discovery: "X32", "X32C" (Compact), "X32P", "X32RACK", "X32CORE".
+    pub model: String,
+    /// Firmware version reported to clients. Set it to match the X32-Edit version in use.
+    pub firmware: String,
+}
+
+impl Default for X32Config {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:10023".parse().unwrap(),
+            name: "x32rm".into(),
+            model: "X32".into(),
+            firmware: "4.06".into(),
+        }
+    }
 }
 
 /// USB (ALSA) audio device.

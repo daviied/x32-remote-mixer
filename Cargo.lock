@@ -77,6 +77,8 @@ dependencies = [
  "engine",
  "env_logger",
  "log",
+ "model",
+ "rtrb",
  "serde",
  "serde_json",
  "tempfile",
@@ -249,9 +251,14 @@ dependencies = [
  "anyhow",
  "audio",
  "dsp",
+ "log",
+ "model",
  "rtrb",
  "serde",
+ "tempfile",
+ "tokio",
  "toml",
+ "x32osc",
 ]
 
 [[package]]
@@ -562,6 +569,13 @@ dependencies = [
 [[package]]
 name = "model"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "tempfile",
+ "tokio",
+ "x32osc",
+]
 
 [[package]]
 name = "once_cell"

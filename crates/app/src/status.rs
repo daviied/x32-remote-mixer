@@ -14,6 +14,7 @@ pub struct Status {
     pub cfg: Config,
     pub stream: Option<Arc<StreamStats>>,
     pub audio_error: Option<String>,
+    pub clients: Option<engine::x32server::ClientList>,
 }
 
 fn cpu_temp_c() -> Option<f64> {
@@ -62,7 +63,7 @@ impl web::StatusSource for Status {
             },
             "control": {
                 "mode": match self.cfg.control.mode { ControlMode::X32 => "x32", ControlMode::Sq => "sq", ControlMode::Off => "off" },
-                "clients": [],
+                "clients": self.clients.as_ref().map(|c| c.0.lock().unwrap().clone()).unwrap_or_default(),
             },
         })
     }

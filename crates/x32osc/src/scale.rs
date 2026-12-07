@@ -125,11 +125,22 @@ fn quantize(f: f32, steps: u16) -> f32 {
     (f * n).round() / n
 }
 
+/// Rounds to `d` decimals and removes negative zero ("-0.0" -> "0.0").
+fn round_to(v: f32, d: u8) -> f32 {
+    let k = 10f32.powi(d as i32);
+    let r = (v * k).round() / k;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
 fn fmt_num(v: f32, fmt: Fmt) -> String {
     match fmt {
-        Fmt::Dec(d) => format!("{:.*}", d as usize, v),
+        Fmt::Dec(d) => format!("{:.*}", d as usize, round_to(v, d)),
         Fmt::Signed(d) => {
-            let s = format!("{:.*}", d as usize, v);
+            let s = format!("{:.*}", d as usize, round_to(v, d));
             if s.starts_with('-') {
                 s
             } else {

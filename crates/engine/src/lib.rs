@@ -4,8 +4,10 @@
 //! 16 post-fader bus sends, LR and mono, PFL solo bus, and an output routing map.
 
 pub mod bench;
+pub mod bind;
 pub mod graph;
 pub mod io;
+pub mod x32server;
 
 pub use graph::{Control, Graph, MeterFrame, Param};
 pub use io::{IoProfile, Source};

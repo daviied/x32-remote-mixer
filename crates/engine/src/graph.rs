@@ -64,6 +64,10 @@ pub enum Param {
 pub struct MeterFrame {
     pub inputs: [f32; MAX_INPUTS],
     pub outputs: [f32; MAX_OUTPUTS],
+    pub buses: [f32; BUSES],
+    /// Main L, R.
+    pub main: [f32; 2],
+    pub mono: f32,
 }
 
 impl Default for MeterFrame {
@@ -71,6 +75,9 @@ impl Default for MeterFrame {
         Self {
             inputs: [0.0; MAX_INPUTS],
             outputs: [0.0; MAX_OUTPUTS],
+            buses: [0.0; BUSES],
+            main: [0.0; 2],
+            mono: 0.0,
         }
     }
 }
@@ -285,6 +292,14 @@ impl AudioProcess for Graph {
                 mix_into(&mut self.bus[bus * b..(bus + 1) * b], &self.post, g);
             }
         }
+
+        for k in 0..BUSES {
+            let p = peak(&self.bus[k * b..(k + 1) * b]);
+            self.meter.buses[k] = self.meter.buses[k].max(p);
+        }
+        self.meter.main[0] = self.meter.main[0].max(peak(&self.main[..b]));
+        self.meter.main[1] = self.meter.main[1].max(peak(&self.main[b..]));
+        self.meter.mono = self.meter.mono.max(peak(&self.mono));
 
         // Monitor: soloed channels, or main LR when nothing is soloed (X32 behaviour).
         if !any_solo {

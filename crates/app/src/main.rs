@@ -1,18 +1,17 @@
 //! x32rm: software X32 mixer. One binary, two roles (site, remote).
 
 mod config;
+mod site;
 mod status;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Context;
-use audio::{AudioBackend, RunningStream, StreamConfig};
 use clap::{Parser, Subcommand};
 use engine::IoProfile;
 
-use config::{Backend, Config, Role};
+use config::{Config, Role};
 
 #[derive(Parser)]
 #[command(
@@ -128,41 +127,6 @@ fn bench(seconds: f64, profile: Option<IoProfile>, rate: Option<u32>, block: Opt
     );
 }
 
-fn start_audio(cfg: &Config) -> anyhow::Result<(Box<dyn RunningStream>, engine::Control)> {
-    let a = &cfg.audio;
-    let sc = StreamConfig {
-        sample_rate: a.sample_rate,
-        block_size: a.block(),
-        inputs: a.io_profile.inputs(),
-        outputs: a.io_profile.outputs(),
-    };
-    let backend: Box<dyn AudioBackend> = match a.backend {
-        Backend::Sim => Box::new(audio::sim::SimBackend { sim: a.sim.clone() }),
-        Backend::Dante | Backend::Usb | Backend::DanteUsb => {
-            anyhow::bail!(
-                "backend \"{}\" comes in Phase 5; use \"sim\"",
-                a.backend.as_str()
-            )
-        }
-    };
-    // Phase 3 connects the control side to the OSC server.
-    let (graph, control) = engine::Graph::new(a.io_profile, a.sample_rate, a.block());
-    let s = backend
-        .start(sc, a.rt, Box::new(graph))
-        .context("start audio")?;
-    log::info!(
-        "audio: {} {} Hz, block {}, {} in / {} out (outputs {}-{} = solo L/R)",
-        a.backend.as_str(),
-        a.sample_rate,
-        a.block(),
-        sc.inputs,
-        sc.outputs,
-        sc.outputs - 1,
-        sc.outputs
-    );
-    Ok((s, control))
-}
-
 fn run(cfg: Config) -> anyhow::Result<()> {
     let web_cfg = web::WebConfig {
         bind: cfg.web.bind.clone(),
@@ -171,36 +135,41 @@ fn run(cfg: Config) -> anyhow::Result<()> {
     // Check the password before audio starts, so a bad config fails at once.
     web::Auth::new(&web_cfg.password)?;
 
-    let (stream, _control, audio_error) = match cfg.role {
-        Role::Site => match start_audio(&cfg) {
-            Ok((s, c)) => (Some(s), Some(c), None),
-            Err(e) => {
-                log::error!("{e:#}");
-                (None, None, Some(format!("{e:#}")))
-            }
-        },
-        Role::Remote => {
-            log::info!("remote role: X32 control sync comes in Phase 6");
-            (None, None, None)
-        }
-    };
-    let status = Arc::new(status::Status {
-        started: Instant::now(),
-        cfg,
-        stream: stream.as_ref().map(|s| s.stats()),
-        audio_error,
-    });
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    rt.block_on(web::serve(web_cfg, status, shutdown_signal()))?;
-    if let Some(s) = stream {
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+
+    let mut site = match cfg.role {
+        Role::Site => Some(site::Site::start(&cfg)?),
+        Role::Remote => {
+            log::info!("remote role: X32 control sync comes in Phase 6");
+            None
+        }
+    };
+    if let Some(s) = site.as_mut() {
+        let _g = rt.enter();
+        s.spawn(&cfg, sd_rx);
+    }
+    let status = Arc::new(status::Status {
+        started: Instant::now(),
+        stream: site
+            .as_ref()
+            .and_then(|s| s.stream.as_ref().map(|s| s.stats())),
+        audio_error: site.as_ref().and_then(|s| s.audio_error.clone()),
+        clients: site.as_ref().map(|s| s.clients.clone()),
+        cfg,
+    });
+
+    let r = rt.block_on(web::serve(web_cfg, status, shutdown_signal()));
+    let _ = sd_tx.send(true);
+    if let Some(s) = site {
         s.stop();
     }
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
     log::info!("stopped");
-    Ok(())
+    r
 }
 
 async fn shutdown_signal() {

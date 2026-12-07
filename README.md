@@ -15,11 +15,27 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | Phase | Content | State |
 |---|---|---|
 | 0 | Repo, plan | done |
-| 1 | Workspace, CI, `sim` backend, `bench`, config, systemd unit, web UI Status page | done |
-| 2 | `x32osc` parameter tree and scaling | next |
-| 3–11 | X32 mode, DSP, Dante, remote role, media, web UI, FX, SQ mode, hardening | open |
+| 1 | Workspace, CI, `sim` backend, `bench`, config, systemd unit, web UI Status page | done (CI file must be moved in place) |
+| 2 | `x32osc` OSC codec, parameter tree (8814 params), scaling, node text | done |
+| 3 | X32 mode: OSC server, state, scenes, persistence | done; X32-Edit test open |
+| 4–11 | DSP, Dante/USB, remote role, media, web UI, FX, SQ mode, hardening | open |
 
-The Phase 1 DSP graph is a placeholder: per input fader, mute, pan, 16 post-fader bus sends, LR, mono and a PFL solo bus. The X32 channel strip comes in Phase 4.
+## X32 mode (X32-Edit, Mixing Station)
+
+With `control.mode = "x32"` (default), `x32rm` answers on UDP 10023 like an X32:
+
+- Discovery: `/xinfo`, `/info`, `/status`. Name, model and firmware come from `[control.x32]`.
+- Get and set of every parameter in the tree, and `/node` (text form, as in `.scn` files).
+- `/xremote`: changes from any client, the web UI or the remote role go to every other subscribed client (10 s expiry).
+- Meters: `/meters` (banks 0–3 carry engine levels; others are zeros), `/batchsubscribe`, `/formatsubscribe`, `/renew`, `/unsubscribe`.
+- Scenes: `/save ,sis scene N name`, `/load ,si scene N`, `/delete`. Files: `<state_dir>/scenes/NNN.scn` (X32 text format).
+- State: `<state_dir>/state.scn`, saved 2 s after the last change (atomic write) and at shutdown; loaded at boot.
+
+In X32-Edit, enter the address of the machine that runs `x32rm` (or use its discovery). Set `control.x32.firmware` to the firmware version your X32-Edit expects.
+
+Known gaps (Phase 3): FX parameters use raw 0..1 values (per-FX text tables come with FX in Phase 9); `/-prefs` nodes are not served; meter banks 4–16 are zeros.
+
+The DSP graph is still the Phase 1 placeholder (fader, mute, pan, 16 post-fader sends, LR, mono, PFL solo, DCAs and mute groups). The X32 channel strip comes in Phase 4.
 
 ## I/O profiles
 
@@ -83,6 +99,9 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | `audio.sim.source` | `tones` | `tones`, `pink`, `silence`, `file` (`audio.sim.file` = WAV) |
 | `web.bind` | `["127.0.0.1:8080"]` | LAN/VPN addresses only. Never a public interface. |
 | `web.password` | empty | Prefer the `X32RM_WEB_PASSWORD` environment variable. At least 8 characters. |
+| `control.mode` | `x32` | `x32`, `sq` (Phase 10), `off` |
+| `control.x32.bind` | `0.0.0.0:10023` | UDP address of the X32 OSC server |
+| `control.x32.name`, `.model`, `.firmware` | `x32rm`, `X32`, `4.06` | Discovery reply |
 | `link.transport` | `wireguard` | `wireguard` (normal) or `lan`: site and remote on one LAN, no VPN, for tests. `lan` accepts only private peer addresses. |
 | `link.peer`, `link.psk` | empty | Phase 6. Prefer `X32RM_LINK_PSK` for the key. |
 
