@@ -412,3 +412,118 @@ fn media_tap_carries_inputs_main_and_raw_meters() {
     assert!((f.raw_ms[2] - 0.25).abs() < 1e-6);
     assert_eq!(f.raw_ms[0], 0.0);
 }
+
+#[test]
+fn fx_send_and_return_reach_main() {
+    let p = IoProfile::In40Out16;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    // ch 4 -> bus 1 only; FX1 = flat stereo GEQ fed by bus 1 (both sides); return 1 to main.
+    push(
+        &mut c,
+        Param::LrOn {
+            strip: Strip::Input(3),
+            on: false,
+        },
+    );
+    push(
+        &mut c,
+        Param::Send {
+            ch: 3,
+            bus: 0,
+            gain: 0.5,
+            tap: Tap::Post,
+        },
+    );
+    push(
+        &mut c,
+        Param::FxType {
+            slot: 0,
+            kind: FxKind::Geq { dual: false },
+        },
+    );
+    push(
+        &mut c,
+        Param::FxSource {
+            slot: 0,
+            l: 1,
+            r: 1,
+        },
+    );
+    // FX return 2 (FX1R) muted: only FX1L reaches main.
+    push(
+        &mut c,
+        Param::Mute {
+            strip: Strip::Input(41),
+            on: true,
+        },
+    );
+    let out = run(&mut g, &dc(p, 3, 1.0), 20);
+    assert!(
+        (out_ch(&out, 0) - 0.5 * C3DB).abs() < 1e-4,
+        "{}",
+        out_ch(&out, 0)
+    );
+    // An insert-only slot (5) with a type is silent.
+    push(
+        &mut c,
+        Param::FxType {
+            slot: 4,
+            kind: FxKind::Delay,
+        },
+    );
+    push(
+        &mut c,
+        Param::FxSource {
+            slot: 4,
+            l: 1,
+            r: 1,
+        },
+    );
+    run(&mut g, &dc(p, 3, 1.0), 4);
+    assert!(g.fx_out[8 * B..10 * B].iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn bus_insert_runs_the_fx_in_the_strip() {
+    let p = IoProfile::In40Out16;
+    let (mut g, mut c) = Graph::new(p, 48_000, B);
+    push(
+        &mut c,
+        Param::Send {
+            ch: 3,
+            bus: 0,
+            gain: 1.0,
+            tap: Tap::Post,
+        },
+    );
+    // Slot 5: stereo GEQ, master -6 dB (raw 0.3), as a POST insert on bus 1 (L side).
+    push(
+        &mut c,
+        Param::FxType {
+            slot: 4,
+            kind: FxKind::Geq { dual: false },
+        },
+    );
+    push(
+        &mut c,
+        Param::FxPar {
+            slot: 4,
+            i: 31,
+            v: 0.3,
+        },
+    );
+    push(
+        &mut c,
+        Param::Insert {
+            strip: Strip::Bus(0),
+            insert: Some(Insert {
+                slot: 4,
+                side: 0,
+                pre: false,
+            }),
+        },
+    );
+    let out = run(&mut g, &dc(p, 3, 1.0), 10);
+    let want = 10f32.powf(-6.0 / 20.0);
+    assert!((out_ch(&out, 3) - want).abs() < 1e-3, "{}", out_ch(&out, 3));
+}

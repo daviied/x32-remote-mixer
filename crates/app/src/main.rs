@@ -190,7 +190,7 @@ fn bench(
         }
     }
     println!(
-        "All DSP features on (no FX). {} worker thread(s) + the audio thread. % = share of one block period.",
+        "All DSP features on, FX 1-4 in send mode (2 reverbs, delay, chorus). {} worker thread(s) + the audio thread. % = share of one block period.",
         workers
     );
 }

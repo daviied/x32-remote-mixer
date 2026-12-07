@@ -5,8 +5,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use audio::{AudioBuf, AudioBufMut, AudioProcess};
 use dsp::eq::{BandSet, EqType};
-use engine::strip::Tap;
+use dsp::fx::{reverb::RevStyle, Kind};
+use engine::strip::{Insert, Tap};
 use engine::{Graph, IoProfile, Param, Source, Strip, Workers};
+
+const FX_KINDS: [Kind; 6] = [
+    Kind::Reverb(RevStyle::Room),
+    Kind::Delay,
+    Kind::Flanger,
+    Kind::Geq { dual: true },
+    Kind::Off,
+    Kind::Chorus,
+];
 
 struct Counting;
 static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -83,6 +93,28 @@ fn check(workers: usize) {
             Param::Mute {
                 strip: Strip::MainSt,
                 on: k % 5 == 0,
+            },
+            Param::FxType {
+                slot: (k % 8) as u8,
+                kind: FX_KINDS[(k / 8) as usize % FX_KINDS.len()],
+            },
+            Param::FxPar {
+                slot: (k % 4) as u8,
+                i: (k % 64) as u8,
+                v: (k % 11) as f32 / 10.0,
+            },
+            Param::Insert {
+                strip: Strip::Bus((k % 16) as u8),
+                insert: (k % 3 != 0).then_some(Insert {
+                    slot: (4 + k % 4) as u8,
+                    side: (k % 2) as u8,
+                    pre: k % 5 == 0,
+                }),
+            },
+            Param::FxSource {
+                slot: (k % 4) as u8,
+                l: (k % 18) as u8,
+                r: ((k + 3) % 18) as u8,
             },
         ];
         for x in ps {

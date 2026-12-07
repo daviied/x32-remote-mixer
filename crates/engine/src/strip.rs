@@ -7,6 +7,7 @@
 use dsp::delay::Delay;
 use dsp::dynamics::{Compressor, DynSet, Gate, GateSet};
 use dsp::eq::{BandSet, HpSlope, Hpf, ParamEq};
+use dsp::fx::{FxUnit, Kind as FxKind};
 use dsp::gain::pan_constant_power;
 use dsp::Smoother;
 
@@ -354,6 +355,45 @@ impl InputStrip {
 }
 
 /// Bus, matrix or main strip. `ch` = 1 (mono) or 2 (main LR).
+/// FX insert on an output strip (`.../insert`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Insert {
+    /// FX slot, 0-based.
+    pub slot: u8,
+    /// Mono strips: FX side used (0 L, 1 R). Stereo strips use both sides.
+    pub side: u8,
+    /// Before the EQ and dynamics (X32 PRE), else after them (POST, before the fader).
+    pub pre: bool,
+}
+
+/// Runs `fx` in place on tap `t` (< 3) of `tap`. Tap 3 (POST) is free here and holds the
+/// FX output for the moment.
+fn insert_at(
+    tap: &mut [[Vec<f32>; 4]; 2],
+    t: usize,
+    stereo: bool,
+    ins: Insert,
+    fx: &mut FxUnit,
+    b: usize,
+) {
+    if fx.kind() == FxKind::Off {
+        return;
+    }
+    let [a, bb] = tap;
+    let (al, ar) = a.split_at_mut(3);
+    let (bl, br) = bb.split_at_mut(3);
+    let r_in: &[f32] = if stereo { &bl[t][..b] } else { &al[t][..b] };
+    fx.process(&al[t][..b], r_in, &mut ar[0][..b], &mut br[0][..b]);
+    if stereo {
+        al[t][..b].copy_from_slice(&ar[0][..b]);
+        bl[t][..b].copy_from_slice(&br[0][..b]);
+    } else if ins.side == 1 {
+        al[t][..b].copy_from_slice(&br[0][..b]);
+    } else {
+        al[t][..b].copy_from_slice(&ar[0][..b]);
+    }
+}
+
 pub struct OutStrip {
     pub ch: usize,
     pub dynamics: Compressor,
@@ -374,6 +414,7 @@ pub struct OutStrip {
     tap: [[Vec<f32>; 4]; 2],
     pub meter_dyn: f32,
     pub meter_out: [f32; 2],
+    pub insert: Option<Insert>,
 }
 
 impl OutStrip {
@@ -402,24 +443,38 @@ impl OutStrip {
             tap: std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0; block])),
             meter_dyn: 0.0,
             meter_out: [0.0; 2],
+            insert: None,
         }
     }
 
     /// Processes the summed input(s). After this, `post(c)` holds the strip output.
-    pub fn process(&mut self, l: &[f32], r: Option<&[f32]>, b: usize) {
+    /// `fx` is the FX rack (for an insert).
+    pub fn process(&mut self, l: &[f32], r: Option<&[f32]>, b: usize, fx: &mut [FxUnit]) {
         let stereo = self.ch == 2;
-        let [a, bb] = &mut self.tap;
-        a[0][..b].copy_from_slice(&l[..b]);
-        if stereo {
-            bb[0][..b].copy_from_slice(&r.unwrap_or(l)[..b]);
+        {
+            let [a, bb] = &mut self.tap;
+            a[0][..b].copy_from_slice(&l[..b]);
+            if stereo {
+                bb[0][..b].copy_from_slice(&r.unwrap_or(l)[..b]);
+            }
         }
         for t in 1..3 {
-            let (src, dst) = a.split_at_mut(t);
-            dst[0][..b].copy_from_slice(&src[t - 1][..b]);
-            if stereo {
-                let (src, dst) = bb.split_at_mut(t);
+            {
+                let [a, bb] = &mut self.tap;
+                let (src, dst) = a.split_at_mut(t);
                 dst[0][..b].copy_from_slice(&src[t - 1][..b]);
+                if stereo {
+                    let (src, dst) = bb.split_at_mut(t);
+                    dst[0][..b].copy_from_slice(&src[t - 1][..b]);
+                }
             }
+            // PRE insert: on tap 1, before the dynamics and EQ.
+            if let Some(ins) = self.insert.filter(|i| i.pre && t == 1) {
+                if let Some(u) = fx.get_mut(ins.slot as usize) {
+                    insert_at(&mut self.tap, 1, stereo, ins, u, b);
+                }
+            }
+            let [a, bb] = &mut self.tap;
             match t {
                 1 if self.dyn_pre_eq => {
                     if stereo {
@@ -447,6 +502,12 @@ impl OutStrip {
                 _ => {}
             }
         }
+        if let Some(ins) = self.insert.filter(|i| !i.pre) {
+            if let Some(u) = fx.get_mut(ins.slot as usize) {
+                insert_at(&mut self.tap, 2, stereo, ins, u, b);
+            }
+        }
+        let [a, bb] = &mut self.tap;
         self.meter_dyn = self.meter_dyn.max(self.dynamics.take_gr());
         // POST: mute and fader (shared ramp for both sides), then main balance.
         let (fa, ba) = a.split_at_mut(3);
@@ -542,7 +603,7 @@ mod tests {
         let mut s = OutStrip::new(2, 48_000, B);
         s.pan_l.reset(0.0);
         let x = vec![0.5; B];
-        s.process(&x, Some(&x), B);
+        s.process(&x, Some(&x), B, &mut []);
         assert_eq!(s.post(0)[B - 1], 0.0);
         assert_eq!(s.post(1)[B - 1], 0.5);
         let mut mtx = vec![0.0; MTX * B];

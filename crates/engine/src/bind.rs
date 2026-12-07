@@ -6,19 +6,23 @@
 use dsp::delay::OscType;
 use dsp::dynamics::{DynMode, DynSet, GateMode, GateSet, RATIOS};
 use dsp::eq::{BandSet, EqType, HpSlope};
+use dsp::fx::Kind as FxKind;
 use dsp::gain::pan_constant_power;
 use model::Mixer;
 use x32osc::scale::fader_to_db;
+use x32osc::tree::FX_TYPE;
 use x32osc::{ParamId, Value};
 
 use crate::graph::{MonSource, Param, Strip, MATRICES};
-use crate::strip::{KeyFilt, Tap};
-use crate::BUSES;
+use crate::strip::{Insert, KeyFilt, Tap};
+use crate::{BUSES, FXRTN_BASE, FX_RETURNS, FX_SEND_SLOTS, FX_SLOTS};
 
-/// Strip address ("/ch/07" or "/auxin/03") of engine input `i` (0-based).
+/// Strip address ("/ch/07", "/auxin/03", "/fxrtn/02") of engine input `i` (0-based).
 pub fn strip_path(i: usize) -> String {
     if i < 32 {
         format!("/ch/{:02}", i + 1)
+    } else if i >= FXRTN_BASE {
+        format!("/fxrtn/{:02}", i - FXRTN_BASE + 1)
     } else {
         format!("/auxin/{:02}", i - 31)
     }
@@ -47,6 +51,10 @@ fn strip_of(path: &str) -> Option<(Strip, &str)> {
     if let Some(r) = path.strip_prefix("/auxin/") {
         let (n, k) = two(r)?;
         return (n < 8).then_some((Strip::Input(32 + n as u8), &r[k..]));
+    }
+    if let Some(r) = path.strip_prefix("/fxrtn/") {
+        let (n, k) = two(r)?;
+        return (n < FX_RETURNS).then_some((Strip::Input((FXRTN_BASE + n) as u8), &r[k..]));
     }
     if let Some(r) = path.strip_prefix("/bus/") {
         let (n, k) = two(r)?;
@@ -130,9 +138,15 @@ impl Binder {
         Self { inputs }
     }
 
-    fn strips(&self) -> impl Iterator<Item = Strip> {
+    /// Device inputs, then the FX returns.
+    fn input_strips(&self) -> impl Iterator<Item = Strip> {
         (0..self.inputs as u8)
+            .chain(FXRTN_BASE as u8..(FXRTN_BASE + FX_RETURNS) as u8)
             .map(Strip::Input)
+    }
+
+    fn strips(&self) -> impl Iterator<Item = Strip> {
+        self.input_strips()
             .chain((0..BUSES as u8).map(Strip::Bus))
             .chain((0..MATRICES as u8).map(Strip::Mtx))
             .chain([Strip::MainSt, Strip::MainM])
@@ -470,7 +484,7 @@ impl Binder {
 
     /// Every parameter of one strip.
     fn strip(&self, m: &Mixer, s: Strip, out: &mut Vec<Param>) {
-        if let Strip::Input(ch) = s {
+        if let Strip::Input(ch @ 0..40) = s {
             self.preamp(m, ch, out);
             self.delay(m, ch, out);
             self.gate(m, ch, out);
@@ -491,6 +505,65 @@ impl Binder {
         self.solos(m, out);
         self.monitor(m, out);
         self.osc(m, out);
+        for slot in 0..FX_SLOTS {
+            self.fx(m, slot, out);
+        }
+        self.inserts(m, out);
+    }
+
+    /// FX inserts of the output strips. A slot goes to the first strip (bus 1..16, matrix
+    /// 1..6, main LR, mono) that selects it. Slots 1..4 work as inserts only with source INS.
+    fn inserts(&self, m: &Mixer, out: &mut Vec<Param>) {
+        let mut used = [false; FX_SLOTS];
+        for s in self.strips().filter(|s| !matches!(s, Strip::Input(_))) {
+            let p = format!("{}/insert", path_of(s));
+            let sel = int(m, &format!("{p}/sel"));
+            let mut insert = None;
+            if on(m, &format!("{p}/on")) && (1..=16).contains(&sel) {
+                let slot = ((sel - 1) / 2) as usize;
+                let free =
+                    slot >= FX_SEND_SLOTS || int(m, &format!("/fx/{}/source/l", slot + 1)) == 0;
+                if free && !used[slot] {
+                    used[slot] = true;
+                    insert = Some(Insert {
+                        slot: slot as u8,
+                        side: ((sel - 1) % 2) as u8,
+                        pre: int(m, &format!("{p}/pos")) == 0,
+                    });
+                }
+            }
+            out.push(Param::Insert { strip: s, insert });
+        }
+    }
+
+    fn fx_source(&self, m: &Mixer, slot: usize, out: &mut Vec<Param>) {
+        if slot < FX_SEND_SLOTS {
+            let p = format!("/fx/{}/source", slot + 1);
+            out.push(Param::FxSource {
+                slot: slot as u8,
+                l: int(m, &format!("{p}/l")).clamp(0, 17) as u8,
+                r: int(m, &format!("{p}/r")).clamp(0, 17) as u8,
+            });
+        }
+    }
+
+    /// FX slot: engine, all 64 parameters, send source.
+    fn fx(&self, m: &Mixer, slot: usize, out: &mut Vec<Param>) {
+        let p = format!("/fx/{}", slot + 1);
+        let t = int(m, &format!("{p}/type"));
+        let name = FX_TYPE.get(t as usize).copied().unwrap_or("");
+        out.push(Param::FxType {
+            slot: slot as u8,
+            kind: FxKind::from_x32(name),
+        });
+        for i in 0..dsp::fx::PARS {
+            out.push(Param::FxPar {
+                slot: slot as u8,
+                i: i as u8,
+                v: m.at(&format!("{p}/par/{:02}", i + 1)).as_f32(),
+            });
+        }
+        self.fx_source(m, slot, out);
     }
 
     /// Parameters affected by a change of `id`. `m` holds the new state.
@@ -498,7 +571,7 @@ impl Binder {
         let path = &m.tree().def(id).path;
         if let Some((s, rest)) = strip_of(path) {
             if let Strip::Input(i) = s {
-                if i as usize >= self.inputs {
+                if i as usize >= self.inputs && (i as usize) < FXRTN_BASE {
                     return;
                 }
             }
@@ -508,6 +581,9 @@ impl Binder {
                 (Strip::Input(ch), "delay") => self.delay(m, ch, out),
                 (Strip::Input(ch), "gate") => self.gate(m, ch, out),
                 (_, "dyn") => self.dynamics(m, s, out),
+                // Channel inserts are not built yet.
+                (Strip::Input(_), "insert") => {}
+                (_, "insert") => self.inserts(m, out),
                 (_, "eq") => self.eq(m, s, out),
                 (_, "mix") if rest == "mix/fader" || rest == "mix/on" => self.level(m, s, out),
                 (_, "mix") => self.mix(m, s, out),
@@ -527,8 +603,8 @@ impl Binder {
                 self.level(m, s, out);
             }
         } else if path.starts_with("/config/buslink") {
-            for ch in 0..self.inputs as u8 {
-                self.mix(m, Strip::Input(ch), out);
+            for s in self.input_strips() {
+                self.mix(m, s, out);
             }
         } else if path.starts_with("/config/mtxlink") {
             for s in (0..BUSES as u8)
@@ -542,6 +618,29 @@ impl Binder {
             self.monitor(m, out);
         } else if path.starts_with("/config/osc/") || path == "/-stat/osc/on" {
             self.osc(m, out);
+        } else if let Some(r) = path.strip_prefix("/fx/") {
+            let slot = r.get(..1).and_then(|c| c.parse::<usize>().ok());
+            let Some(slot) = slot.filter(|n| (1..=FX_SLOTS).contains(n)).map(|n| n - 1) else {
+                return;
+            };
+            let rest = &r[1..];
+            if let Some(n) = rest
+                .strip_prefix("/par/")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if (1..=dsp::fx::PARS).contains(&n) {
+                    out.push(Param::FxPar {
+                        slot: slot as u8,
+                        i: (n - 1) as u8,
+                        v: m.at(path).as_f32(),
+                    });
+                }
+            } else if rest.starts_with("/source") {
+                self.fx_source(m, slot, out);
+                self.inserts(m, out);
+            } else {
+                self.fx(m, slot, out);
+            }
         }
     }
 }
@@ -731,5 +830,98 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn fx_return_strip_and_fx_slot() {
+        let mut m = Mixer::new();
+        let out = change(&mut m, "/fxrtn/02/mix/fader +0.0");
+        assert!(out.iter().any(|p| matches!(
+            p,
+            Param::Fader {
+                strip: Strip::Input(41),
+                ..
+            }
+        )));
+        let out = change(&mut m, "/fx/1/type DLY");
+        assert!(out.contains(&Param::FxType {
+            slot: 0,
+            kind: FxKind::Delay
+        }));
+        assert_eq!(
+            out.iter()
+                .filter(|p| matches!(p, Param::FxPar { slot: 0, .. }))
+                .count(),
+            64
+        );
+        let out = change(&mut m, "/fx/1/par/02 0.25");
+        assert_eq!(out.len(), 1);
+        match out[0] {
+            Param::FxPar { slot: 0, i: 1, v } => assert!((v - 0.25).abs() < 0.01, "{v}"),
+            p => panic!("{p:?}"),
+        }
+        let out = change(&mut m, "/fx/2/source/l MIX5");
+        assert!(out.contains(&Param::FxSource {
+            slot: 1,
+            l: 5,
+            r: 4
+        }));
+        // Full recall includes FX returns and FX slots.
+        let mut all = Vec::new();
+        Binder::new(40).full(&m, &mut all);
+        assert!(all.iter().any(|p| matches!(
+            p,
+            Param::Solo {
+                strip: Strip::Input(47),
+                ..
+            }
+        )));
+        assert_eq!(
+            all.iter()
+                .filter(|p| matches!(p, Param::FxType { .. }))
+                .count(),
+            8
+        );
+    }
+
+    #[test]
+    fn inserts_take_a_free_slot_once() {
+        let mut m = Mixer::new();
+        m.apply_line("/bus/01/insert ON PRE FX5R", Origin::Web);
+        let out = change(&mut m, "/bus/02/insert/sel FX5L");
+        let ins = |s: Strip| {
+            out.iter()
+                .find_map(|p| match p {
+                    Param::Insert { strip, insert } if *strip == s => Some(*insert),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            ins(Strip::Bus(0)),
+            Some(Insert {
+                slot: 4,
+                side: 1,
+                pre: true
+            })
+        );
+        // Bus 2 is off; when on, slot 5 is already in use by bus 1.
+        assert_eq!(ins(Strip::Bus(1)), None);
+        let out = change(&mut m, "/bus/02/insert/on ON");
+        assert!(out.contains(&Param::Insert {
+            strip: Strip::Bus(1),
+            insert: None
+        }));
+        // FX1 has a bus source: not free as an insert until its source is INS.
+        m.apply_line("/main/st/insert ON POST FX1L", Origin::Web);
+        let out = change(&mut m, "/fx/1/source/l INS");
+        assert!(out.contains(&Param::Insert {
+            strip: Strip::MainSt,
+            insert: Some(Insert {
+                slot: 0,
+                side: 0,
+                pre: false
+            })
+        }));
     }
 }

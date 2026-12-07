@@ -169,6 +169,27 @@ pub fn setup(profile: IoProfile, ctl: &mut Control, g: &mut Graph, block: usize)
         on: true,
         afl: true,
     });
+    // FX 1..4 in send mode (two reverbs, delay, chorus) from buses 13..16; returns to main.
+    use dsp::fx::{reverb::RevStyle, Kind};
+    let kinds = [
+        Kind::Reverb(RevStyle::Hall),
+        Kind::Reverb(RevStyle::Plate),
+        Kind::Delay,
+        Kind::Chorus,
+    ];
+    for (slot, kind) in kinds.into_iter().enumerate() {
+        let slot = slot as u8;
+        let _ = ctl.params.push(Param::FxType { slot, kind });
+        let _ = ctl.params.push(Param::FxSource {
+            slot,
+            l: 13 + slot,
+            r: 13 + slot,
+        });
+        for i in 0..12 {
+            let _ = ctl.params.push(Param::FxPar { slot, i, v: 0.6 });
+        }
+        drain(g);
+    }
     drain(g);
 }
 

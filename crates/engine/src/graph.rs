@@ -17,15 +17,16 @@ use audio::{AudioBuf, AudioBufMut, AudioProcess, RtConfig};
 use dsp::delay::{OscType, Oscillator};
 use dsp::dynamics::{DynSet, GateSet};
 use dsp::eq::{BandSet, HpSlope};
+use dsp::fx::{FxUnit, Kind as FxKind};
 use dsp::gain::pan_constant_power;
 use dsp::Smoother;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::io::{IoProfile, Source};
 use crate::strip::{
-    apply_gain, mix_into, peak, Accum, InputStrip, KeyFilt, OutStrip, Tap, MTX, RAMP_MS,
+    apply_gain, mix_into, peak, Accum, InputStrip, Insert, KeyFilt, OutStrip, Tap, MTX, RAMP_MS,
 };
-use crate::{BUSES, MAX_INPUTS, MAX_OUTPUTS};
+use crate::{BUSES, FXRTN_BASE, FX_RETURNS, FX_SEND_SLOTS, FX_SLOTS, MAX_INPUTS, MAX_OUTPUTS};
 
 const PARAM_QUEUE: usize = 8192;
 const METER_QUEUE: usize = 64;
@@ -156,6 +157,29 @@ pub enum Param {
         out: u8,
         src: Source,
     },
+    /// FX slot engine (0-based slot).
+    FxType {
+        slot: u8,
+        kind: FxKind,
+    },
+    /// FX raw parameter (0-based index, value 0..1).
+    FxPar {
+        slot: u8,
+        i: u8,
+        v: f32,
+    },
+    /// FX send source per side: 0 insert, 1..16 bus, 17 mono/center (X32 `FX_SOURCE`).
+    FxSource {
+        slot: u8,
+        l: u8,
+        r: u8,
+    },
+    /// FX insert of an output strip (bus, matrix, main). The binder gives a slot to one
+    /// strip at most.
+    Insert {
+        strip: Strip,
+        insert: Option<Insert>,
+    },
 }
 
 /// Peak levels (linear) and gain reduction (dB) since the last frame.
@@ -176,6 +200,8 @@ pub struct MeterFrame {
     pub main_gr: f32,
     /// Monitor (solo) L, R.
     pub solo: [f32; 2],
+    /// FX returns 1..8 (after the return strip's input stage).
+    pub fxrtn: [f32; FX_RETURNS],
     /// Device input before trim: peak and mean square over the meter period (meter proxy).
     pub raw_peak: [f32; MAX_INPUTS],
     pub raw_ms: [f32; MAX_INPUTS],
@@ -195,6 +221,7 @@ impl Default for MeterFrame {
             mono: 0.0,
             main_gr: 0.0,
             solo: [0.0; 2],
+            fxrtn: [0.0; FX_RETURNS],
             raw_peak: [0.0; MAX_INPUTS],
             raw_ms: [0.0; MAX_INPUTS],
         }
@@ -350,6 +377,14 @@ pub struct Graph {
     meter_blocks: u32,
     meter_count: u32,
     raw_ss: [f32; MAX_INPUTS],
+    /// FX return strips (engine inputs FXRTN_BASE..).
+    fxrtn: Vec<InputStrip>,
+    fx: Vec<FxUnit>,
+    fx_src: [(u8, u8); FX_SLOTS],
+    /// FX outputs of the last block, slot-major: (slot * 2 + side) * block. The returns use
+    /// them one block later (sends come from the bus outputs of the same block).
+    fx_out: Vec<f32>,
+    fx_zero: Vec<f32>,
     media: Producer<f32>,
     media_on: Arc<AtomicBool>,
     media_drops: Arc<AtomicU64>,
@@ -455,6 +490,13 @@ impl Graph {
             meter_blocks: (fs / (METER_HZ * block as u32)).max(1),
             meter_count: 0,
             raw_ss: [0.0; MAX_INPUTS],
+            fxrtn: (0..FX_RETURNS)
+                .map(|_| InputStrip::new(fs, block))
+                .collect(),
+            fx: (0..FX_SLOTS).map(|_| FxUnit::new(fs)).collect(),
+            fx_src: [(0, 0); FX_SLOTS],
+            fx_out: vec![0.0; FX_SLOTS * 2 * block],
+            fx_zero: vec![0.0; block],
             media: media_tx,
             media_on: media_on.clone(),
             media_drops: media_drops.clone(),
@@ -491,6 +533,9 @@ impl Graph {
 
     /// Input strip `i`. Only while the workers are idle (between blocks).
     fn input(&mut self, i: usize) -> Option<&mut InputStrip> {
+        if i >= FXRTN_BASE {
+            return self.fxrtn.get_mut(i - FXRTN_BASE);
+        }
         let (k, j) = *self.map.get(i)?;
         // SAFETY: called from `process` before the block starts, or with no block running:
         // every worker has finished (done == gen), so the audio thread owns all banks.
@@ -706,6 +751,24 @@ impl Graph {
             Param::Route { out, src } if (out as usize) < self.routing.len() => {
                 self.routing[out as usize] = src
             }
+            Param::FxType { slot, kind } => {
+                if let Some(u) = self.fx.get_mut(slot as usize) {
+                    u.set_kind(kind);
+                }
+            }
+            Param::FxPar { slot, i, v } => {
+                if let Some(u) = self.fx.get_mut(slot as usize) {
+                    u.set_par(i as usize, v);
+                }
+            }
+            Param::FxSource { slot, l, r } if (slot as usize) < FX_SEND_SLOTS => {
+                self.fx_src[slot as usize] = (l, r);
+            }
+            Param::Insert { strip, insert } => {
+                if let Some(s) = self.out(strip) {
+                    s.insert = insert;
+                }
+            }
             _ => {}
         }
     }
@@ -794,6 +857,12 @@ impl AudioProcess for Graph {
             self.meter.raw_peak[i] = self.meter.raw_peak[i].max(peak(x));
         }
         self.run_banks(&input);
+        // FX returns: last block's FX outputs into the return strips.
+        for (j, s) in self.fxrtn.iter_mut().enumerate() {
+            s.process(&self.fx_out[j * b..(j + 1) * b], &|_| None, &mut self.acc);
+            let m = &mut self.meter.fxrtn[j];
+            *m = m.max(std::mem::take(&mut s.meter_in));
+        }
         self.mtx_sum.fill(0.0);
         self.osc_into();
 
@@ -811,7 +880,7 @@ impl AudioProcess for Graph {
         // Buses -> main LR, mono, matrices, solo.
         let acc = &mut self.acc;
         for (i, bs) in self.bus.iter_mut().enumerate() {
-            bs.process(&acc.bus[i * b..(i + 1) * b], None, b);
+            bs.process(&acc.bus[i * b..(i + 1) * b], None, b, &mut self.fx);
             let post = &bs.tap_of(0, Tap::Post)[..b];
             let (ml, mr) = acc.main.split_at_mut(b);
             // `post` borrows `bs`: the smoothers are copied, stepped, written back.
@@ -840,9 +909,9 @@ impl AudioProcess for Graph {
 
         // Main LR and mono.
         let (ml, mr) = acc.main.split_at(b);
-        self.main_st.process(ml, Some(mr), b);
+        self.main_st.process(ml, Some(mr), b, &mut self.fx);
         self.main_st.send_mtx(&mut self.mtx_sum, b);
-        self.main_m.process(&acc.mono, None, b);
+        self.main_m.process(&acc.mono, None, b, &mut self.fx);
         self.main_m.send_mtx(&mut self.mtx_sum, b);
         for (s, stereo) in [(&self.main_st, true), (&self.main_m, false)] {
             if s.solo {
@@ -870,7 +939,7 @@ impl AudioProcess for Graph {
 
         // Matrices.
         for (i, m) in self.mtx.iter_mut().enumerate() {
-            m.process(&self.mtx_sum[i * b..(i + 1) * b], None, b);
+            m.process(&self.mtx_sum[i * b..(i + 1) * b], None, b, &mut self.fx);
             if m.solo {
                 acc.any_solo = true;
                 let src = &m.tap_of(0, if m.afl { Tap::Post } else { Tap::PostEq })[..b];
@@ -959,6 +1028,7 @@ impl AudioProcess for Graph {
             }
         }
 
+        self.run_fx();
         self.media_out(&input);
 
         self.meter_count += 1;
@@ -976,6 +1046,31 @@ impl AudioProcess for Graph {
 }
 
 impl Graph {
+    /// FX slots in send mode: sources are bus (or mono) outputs of this block. A slot with
+    /// an insert source (`INS`, and slots 5..8) runs inside its strip instead; its returns
+    /// are silent.
+    fn run_fx(&mut self) {
+        let b = self.block;
+        for s in 0..FX_SLOTS {
+            let (out_l, out_r) = self.fx_out[s * 2 * b..(s + 1) * 2 * b].split_at_mut(b);
+            let (cl, cr) = self.fx_src[s];
+            let unit = &mut self.fx[s];
+            if s >= FX_SEND_SLOTS || cl == 0 || cr == 0 || unit.kind() == FxKind::Off {
+                out_l.fill(0.0);
+                out_r.fill(0.0);
+                continue;
+            }
+            let src = |c: u8| -> &[f32] {
+                match c {
+                    1..=16 => &self.bus[c as usize - 1].post(0)[..b],
+                    17 => &self.main_m.post(0)[..b],
+                    _ => &self.fx_zero[..b],
+                }
+            };
+            unit.process(src(cl), src(cr), out_l, out_r);
+        }
+    }
+
     /// Writes this block to the media tap (whole blocks only; a full ring drops the block).
     fn media_out(&mut self, input: &AudioBuf<'_>) {
         if !self.media_on.load(Ordering::Relaxed) {

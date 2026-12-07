@@ -5,6 +5,7 @@ pub mod delay;
 pub mod denormal;
 pub mod dynamics;
 pub mod eq;
+pub mod fx;
 pub mod gain;
 pub mod smooth;
 

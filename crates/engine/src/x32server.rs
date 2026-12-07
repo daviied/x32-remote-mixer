@@ -75,7 +75,7 @@ pub fn meter_bank(n: u8, f: &MeterFrame) -> Vec<f32> {
         // 32 ch, 8 aux, 8 fx returns, 16 bus, 6 mtx
         0 => {
             let mut v: Vec<f32> = (0..40).map(ch).collect();
-            v.extend([0.0; 8]);
+            v.extend(f.fxrtn);
             v.extend(f.buses);
             v.extend(f.mtx);
             v
@@ -101,7 +101,7 @@ pub fn meter_bank(n: u8, f: &MeterFrame) -> Vec<f32> {
         3 => {
             let mut v = vec![0.0; 6];
             v.extend((32..40).map(ch));
-            v.extend([0.0; 8]);
+            v.extend(f.fxrtn);
             v
         }
         4 => vec![0.0; 82],

@@ -23,7 +23,8 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | 6 | Remote role: control link (site <-> remote) and X32 sync bridge | done; real X32 + WireGuard test open |
 | 7 | Monitor media: Opus streams, meter proxy, jitter buffer, bandwidth modes + Auto | code done, loopback-tested; real-link and `tc netem` tests open |
 | 8 | Web UI: all pages, config editor, scenes, logs, restart | done; live apply covers `media.bandwidth` only (rest by quick restart) |
-| 9–11 | FX, SQ mode, hardening | open |
+| 9 | FX: 8 slots, 8 returns, send and insert (bus, matrix, main) | done; channel inserts and most FX types open; parameter ranges to verify |
+| 10–11 | SQ mode, hardening | open |
 
 ## X32 mode (X32-Edit, Mixing Station)
 
@@ -49,6 +50,7 @@ Known gaps (Phase 3): FX parameters use raw 0..1 values (per-FX text tables come
 | Bus 1–16 | compressor, 6-band EQ, mute, fader, LR + pan, mono, 6 matrix sends |
 | Matrix 1–6 | compressor, 6-band EQ, mute, fader |
 | Main LR, mono | compressor (linked stereo), 6-band EQ, mute, fader, balance, 6 matrix sends |
+| FX return 1–8 | (FX1L, FX1R .. FX4R) 4-band EQ, mute, fader, pan, LR, mono, 16 sends, DCA, mute groups, solo |
 
 - DCAs and mute groups fold into each strip. Bus link (pan on the odd send) and matrix link are applied to the sends.
 - Solo: PFL/AFL per `/config/solo/chmode` and `busmode`, DCA solo, X32 monitor source (OFF, LR, LR+C, AUX56, AUX78), level, dim, mute.
@@ -57,7 +59,25 @@ Known gaps (Phase 3): FX parameters use raw 0..1 values (per-FX text tables come
 - EQ and HPF are f64. Gain and dynamics are f32. All parameters ramp (10 ms gain, 20 ms EQ glide).
 - Threads: `audio.workers.threads` extra threads run groups of input strips; `audio.workers.cores` pins them. Buses, matrices and main run on the audio thread.
 
-Known gaps: inserts and FX returns (Phase 9), automix, channel/bus link parameter mirroring (the console copies linked settings; X32-Edit does this on a real X32), mono LCR mode, solo source trim. Curve details to compare with a real X32: shelf and cut Q mapping, knee width (6 dB per step), VEQ shape.
+Known gaps: channel and aux inserts, automix, channel/bus link parameter mirroring (the console copies linked settings; X32-Edit does this on a real X32), mono LCR mode, solo source trim. Curve details to compare with a real X32: shelf and cut Q mapping, knee width (6 dB per step), VEQ shape.
+
+### FX (Phase 9)
+
+- 8 slots (`/fx/1`–`/fx/8`). Slots 1–4: send mode, source per side from `/fx/N/source` (MIX1–16, M/C); outputs go to FX returns 1–8. Slots 5–8 (and 1–4 with source `INS`): inserts.
+- Inserts: bus, matrix, main LR and mono (`.../insert/on, pos, sel`). PRE = before dynamics and EQ, POST = after them, before the fader. A slot serves one strip only (the first one in bus, matrix, main order). Mono strips use the FX side in `sel` (FX5L / FX5R).
+- Returns hear the FX one block late (1.3 ms at 48 kHz / 64).
+- Engines are original code, not copies of X32 algorithms:
+
+| X32 type | Engine |
+|---|---|
+| HALL, VREV, AMBI, RPLT, PLAT, ROOM, VRM, CHAM, GATE | FDN reverb (8 lines), style sets decay and size ranges. GATE: short reverb (no gate envelope yet) |
+| DLY | Stereo delay (ST / X / M modes, factors, offset, feedback filters) |
+| CRS, FLNG | Modulated delay (chorus, flanger with feedback) |
+| GEQ2, TEQ2, GEQ, TEQ | 31-band graphic EQ, dual or stereo (TEQ = GEQ filters) |
+| other types | off (silent send, dry insert) |
+
+- Parameter ranges (`/fx/N/par/01`–`64`) come from published X32 documents. Check them with a real X32 (FX type order, ranges, enum steps): see the `verify` notes in `crates/dsp/src/fx/`.
+- CPU: FX 1–4 (two reverbs, delay, chorus) add about 0.5 % of one core on x86 (`x32rm bench`).
 
 ### Offline render
 
