@@ -1,6 +1,7 @@
 //! Monitor media for the remote role: UDP packets, meter frames, meter-proxy noise, Opus
 //! (or PCM16 off Linux) audio, jitter buffer, resampling and bandwidth modes.
 
+pub mod bench;
 pub mod codec;
 pub mod jitter;
 pub mod meters;

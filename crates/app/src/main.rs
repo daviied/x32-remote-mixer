@@ -65,6 +65,15 @@ enum Cmd {
         #[arg(long, value_parser = parse_profile, default_value = "40x16")]
         profile: IoProfile,
     },
+    /// Measure the real upload of each bandwidth mode (Opus on Linux, PCM16 elsewhere).
+    MediaBench {
+        /// Seconds per mode.
+        #[arg(long, default_value_t = 5.0)]
+        seconds: f64,
+        /// Input channels.
+        #[arg(long, default_value_t = 32)]
+        channels: usize,
+    },
     /// Print the default config file.
     DefaultConfig,
 }
@@ -91,6 +100,29 @@ fn main() -> anyhow::Result<()> {
             workers,
         } => {
             bench(seconds, profile, rate, block, workers);
+            Ok(())
+        }
+        Cmd::MediaBench { seconds, channels } => {
+            let (cfg, _) = Config::load(cli.config.as_deref())?;
+            println!(
+                "codec {:?}, {channels} channels, {seconds} s per mode",
+                media::codec::CodecKind::best()
+            );
+            println!("mode     measured kbit/s  table kbit/s  packets/s");
+            for m in [
+                media::mode::Mode::High,
+                media::mode::Mode::Medium,
+                media::mode::Mode::Low,
+            ] {
+                let r = media::bench::run(m, channels, seconds, &cfg.media.modes)?;
+                println!(
+                    "{:<8} {:>15.0} {:>13.0} {:>10.0}",
+                    m.as_str(),
+                    r.kbps,
+                    r.expected_kbps,
+                    r.packets_per_s
+                );
+            }
             Ok(())
         }
         Cmd::Render {

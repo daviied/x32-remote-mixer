@@ -115,6 +115,8 @@ The spec's figures (~3.3 Mbit/s, ~280, ~110 kbit/s) leave out packet headers. Ea
 
 **Auto:** selects the highest mode that needs less than 70 % of the measured upload, with loss below 2 %. It goes down after 5 s of bad reports and up only after 60 s of good ones; going up needs a probe (padding packets at the next mode's rate, at most 10 s, at most one per 5 min) when the upload is not already known. `[media] bandwidth = "high" | "medium" | "low"` overrides Auto. Decisions show in `/api/status` → `media.log`.
 
+`x32rm media-bench` measures the real upload of each mode (Opus on Linux; CI prints it in the job summary). Tests: `crates/media/tests/loopback.rs` runs site → UDP → remote on localhost, also through a relay with 10 % loss (Auto must drop to Low; FEC/concealment must run).
+
 Remote config for monitor audio:
 
 ```toml
@@ -167,6 +169,7 @@ Open `http://127.0.0.1:8080/` and log in.
 | `x32rm run` | Runs the role from the config (default command). `--role site\|remote` overrides it. |
 | `x32rm bench [--seconds N] [--profile 40x16] [--rate 48000] [--block 64] [--workers N]` | Runs the full graph (all DSP on) offline and prints block time (mean, p99, max) per profile and rate. |
 | `x32rm render [--scene F.scn] [--profile P] IN.wav OUT.wav` | Offline render through the mixer. |
+| `x32rm media-bench [--seconds N] [--channels 32]` | Measures the upload of each bandwidth mode. |
 | `x32rm default-config` | Prints the default config. |
 | `-c, --config FILE` | Config file. Default: `/etc/x32rm/config.toml` on Linux, `./x32rm.toml` elsewhere. |
 

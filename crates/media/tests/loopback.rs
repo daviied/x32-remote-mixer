@@ -36,6 +36,46 @@ struct Run {
 
 /// Runs for `secs` and returns the last second of each card channel.
 fn run(selection: Selection, solo: Vec<u8>, program_on_card: Option<[usize; 2]>, secs: f32) -> Run {
+    run_lossy(selection, solo, program_on_card, secs, 0)
+}
+
+/// UDP relay between remote and site that drops `loss` % of the site -> remote packets.
+fn relay(site: SocketAddr, loss: u32, stop: Arc<AtomicBool>) -> SocketAddr {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let a = s.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut remote: Option<SocketAddr> = None;
+        let mut rng = 12345u32;
+        let mut b = vec![0u8; 65_536];
+        while !stop.load(Relaxed) {
+            let Ok((n, from)) = s.recv_from(&mut b) else {
+                continue;
+            };
+            if from == site {
+                rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                if (rng >> 16) % 100 < loss {
+                    continue;
+                }
+                if let Some(r) = remote {
+                    let _ = s.send_to(&b[..n], r);
+                }
+            } else {
+                remote = Some(from);
+                let _ = s.send_to(&b[..n], site);
+            }
+        }
+    });
+    a
+}
+
+fn run_lossy(
+    selection: Selection,
+    solo: Vec<u8>,
+    program_on_card: Option<[usize; 2]>,
+    secs: f32,
+    loss: u32,
+) -> Run {
     let addr = free_udp();
     let key = [42u8; 32];
     let (sctl, rctl) = (Arc::new(MediaCtl::default()), Arc::new(MediaCtl::default()));
@@ -71,9 +111,14 @@ fn run(selection: Selection, solo: Vec<u8>, program_on_card: Option<[usize; 2]>,
     )
     .unwrap();
     let rx = Arc::new(RxStats::default());
+    let to_site = if loss > 0 {
+        relay(addr, loss, stop.clone())
+    } else {
+        addr
+    };
     let (mut mix, rh) = remote::spawn(
         RemoteConfig {
-            site: addr,
+            site: to_site,
             table,
             card_channels: N_IN,
             card_rate: 48_000,
@@ -181,4 +226,20 @@ fn high_mode_sends_all_channels_and_program() {
     );
     assert!(r.rx.streams.load(Relaxed) >= N_IN as u64);
     assert!(r.site.sent_bps.load(Relaxed) > 0);
+}
+
+#[test]
+fn auto_goes_down_on_loss_and_conceals() {
+    // 10 % loss: Auto leaves Medium for Low after 5 s; the solo channel keeps playing.
+    let r = run_lossy(Selection::Auto, vec![3], None, 8.0, 10);
+    let log = r.site.log.lock().unwrap().clone();
+    assert!(log.iter().any(|l| l.contains("auto: low")), "{log:?}");
+    assert!(r.rx.lost.load(Relaxed) > 0);
+    assert!(r.rx.concealed.load(Relaxed) > 0);
+    let x = rms(&r.card[3]);
+    assert!(
+        db(x) > db(0.25 / 2f32.sqrt()) - 3.0,
+        "solo rms {} dB",
+        db(x)
+    );
 }
