@@ -9,6 +9,7 @@ pub mod graph;
 pub mod io;
 pub mod link;
 pub mod render;
+pub mod sqserver;
 pub mod strip;
 pub mod x32server;
 

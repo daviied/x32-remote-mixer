@@ -12,6 +12,7 @@ log.workspace = true
 serde.workspace = true
 rtrb.workspace = true
 tokio.workspace = true
+sqproto.workspace = true
 dsp.workspace = true
 audio.workspace = true
 model.workspace = true

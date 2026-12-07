@@ -173,6 +173,8 @@ const HELP = {
   "web.bind": "One IP:port per line. LAN/VPN addresses only",
   "media.card_device": "Remote: X-USB ALSA device. Empty = control only",
   "media.program_channels": "Two card channels (1-based), e.g. 31, 32. Empty = off",
+  "control.sq.bind": "SQ MIDI protocol, TCP (SQ port 51325)",
+  "control.sq.midi_channel": "1..16, same as the SQ MIDI app",
 };
 
 const get = (o, path) => path.split(".").reduce((x, k) => (x == null ? undefined : x[k]), o);

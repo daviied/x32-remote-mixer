@@ -24,7 +24,8 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | 7 | Monitor media: Opus streams, meter proxy, jitter buffer, bandwidth modes + Auto | code done, loopback-tested; real-link and `tc netem` tests open |
 | 8 | Web UI: all pages, config editor, scenes, logs, restart | done; live apply covers `media.bandwidth` only (rest by quick restart) |
 | 9 | FX: 8 slots, 8 returns, send and insert (bus, matrix, main) | done; channel inserts and most FX types open; parameter ranges to verify |
-| 10–11 | SQ mode, hardening | open |
+| 10 | SQ mode: SQ MIDI protocol server, capture guide, mapping | partial: MixPad protocol (51326) and meters wait for captures |
+| 11 | Hardening | open |
 
 ## X32 mode (X32-Edit, Mixing Station)
 
@@ -40,6 +41,12 @@ With `control.mode = "x32"` (default), `x32rm` answers on UDP 10023 like an X32:
 In X32-Edit, enter the address of the machine that runs `x32rm` (or use its discovery). Set `control.x32.firmware` to the firmware version your X32-Edit expects.
 
 Known gaps (Phase 3): FX parameters use raw 0..1 values (per-FX text tables come with FX in Phase 9); `/-prefs` nodes are not served; meter banks 4–16 are zeros.
+
+## SQ mode (experimental, Phase 10)
+
+With `control.mode = "sq"`, `x32rm` runs the SQ MIDI protocol (published by Allen & Heath) on TCP 51325: levels, mutes, pan, LR assign, aux / FX / matrix sends, masters, DCAs, mute groups. Apps that use SQ MIDI over TCP can control the engine. Mapping: [docs/sq-mapping.md](docs/sq-mapping.md).
+
+SQ MixPad uses a second, unpublished protocol (TCP 51326) and UDP meters. That part needs packet captures from a real SQ: see [docs/sq-capture.md](docs/sq-capture.md).
 
 ## DSP (Phase 4)
 
@@ -212,9 +219,11 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | `audio.sim.source` | `tones` | `tones`, `pink`, `silence`, `file` (`audio.sim.file` = WAV) |
 | `web.bind` | `["127.0.0.1:8080"]` | LAN/VPN addresses only. Never a public interface. |
 | `web.password` | empty | Prefer the `X32RM_WEB_PASSWORD` environment variable. At least 8 characters. |
-| `control.mode` | `x32` | `x32`, `sq` (Phase 10), `off` |
+| `control.mode` | `x32` | `x32`, `sq` (experimental), `off` |
 | `control.x32.bind` | `0.0.0.0:10023` | UDP address of the X32 OSC server |
 | `control.x32.name`, `.model`, `.firmware` | `x32rm`, `X32`, `4.06` | Discovery reply |
+| `control.sq.bind` | `0.0.0.0:51325` | TCP address of the SQ MIDI server |
+| `control.sq.midi_channel` | `1` | MIDI channel 1..16 |
 | `link.transport` | `wireguard` | `wireguard` (normal) or `lan`: site and remote on one LAN, no VPN, for tests. `lan` accepts only private addresses (site `link.bind`, remote `link.peer`). |
 | `link.psk` | empty | Pre-shared key, 16+ characters, the same on both sides. Prefer `X32RM_LINK_PSK`. Site: empty = link off. |
 | `link.bind` | `0.0.0.0:7400` | Site: TCP listen address. Use the WireGuard address (for example `10.8.0.2:7400`). Open no port on the router. |

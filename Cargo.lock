@@ -663,6 +663,7 @@ dependencies = [
  "proto",
  "rtrb",
  "serde",
+ "sqproto",
  "tempfile",
  "tokio",
  "toml",
@@ -1955,6 +1956,9 @@ dependencies = [
 [[package]]
 name = "sqproto"
 version = "0.1.0"
+dependencies = [
+ "x32osc",
+]
 
 [[package]]
 name = "stable_deref_trait"

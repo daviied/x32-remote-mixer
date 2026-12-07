@@ -1,8 +1,10 @@
 [package]
 name = "sqproto"
+description = "Allen & Heath SQ protocol emulation: SQ MIDI (NRPN over TCP 51325) mapped to the X32 model."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+x32osc.workspace = true

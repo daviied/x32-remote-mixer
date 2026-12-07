@@ -167,6 +167,26 @@ pub struct AudioConfig {
 pub struct ControlConfig {
     pub mode: ControlMode,
     pub x32: X32Config,
+    pub sq: SqConfig,
+}
+
+/// SQ mode (experimental): SQ MIDI protocol over TCP. MixPad support needs captures.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SqConfig {
+    /// TCP address of the SQ MIDI server (the SQ uses port 51325).
+    pub bind: SocketAddr,
+    /// MIDI channel 1..16 (SQ default 1).
+    pub midi_channel: u8,
+}
+
+impl Default for SqConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:51325".parse().unwrap(),
+            midi_channel: 1,
+        }
+    }
 }
 
 /// X32 mode (X32-Edit, Mixing Station).
@@ -454,6 +474,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=16).contains(&self.control.sq.midi_channel),
+            "control.sq.midi_channel must be 1..16"
+        );
         let a = &self.audio;
         anyhow::ensure!(
             audio::SAMPLE_RATES.contains(&a.sample_rate),

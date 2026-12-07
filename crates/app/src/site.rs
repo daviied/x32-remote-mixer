@@ -192,7 +192,20 @@ impl Site {
                 });
             }
             ControlMode::Sq => {
-                log::warn!("control mode \"sq\" comes in Phase 10; no app server runs")
+                let sc = engine::sqserver::SqServerConfig {
+                    bind: cfg.control.sq.bind,
+                    midi_channel: cfg.control.sq.midi_channel - 1,
+                };
+                let (m, list, mut sd) =
+                    (self.mixer.clone(), self.clients.clone(), shutdown.clone());
+                tokio::spawn(async move {
+                    let stop = async move {
+                        let _ = sd.wait_for(|v| *v).await;
+                    };
+                    if let Err(e) = engine::sqserver::run(sc, m, list, stop).await {
+                        log::error!("{e:#}");
+                    }
+                });
             }
             ControlMode::Off => log::info!("control mode off: no app protocol server"),
         }
