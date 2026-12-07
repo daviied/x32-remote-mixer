@@ -42,6 +42,11 @@ jobs:
         run: ./target/release/x32rm bench --seconds 2
       - name: media bitrate per mode (Opus)
         run: ./target/release/x32rm media-bench --seconds 3 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: install script (shellcheck, dry run)
+        run: |
+          shellcheck -S warning scripts/*.sh
+          bash scripts/install.sh --dry-run --role site --yes
+          bash scripts/install.sh --dry-run --role remote --yes
       - name: run smoke test
         env:
           X32RM_WEB_PASSWORD: ci-password-123

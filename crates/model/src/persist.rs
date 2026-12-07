@@ -150,4 +150,35 @@ mod tests {
         let want = m.lock().unwrap().at("/ch/02/mix/fader").clone();
         assert_eq!(m2.lock().unwrap().at("/ch/02/mix/fader"), &want);
     }
+
+    /// Power loss during a save: the temp file is partial, the state file is the old one.
+    /// Power loss on a file system that lost the rename: the state file is cut short.
+    #[test]
+    fn power_loss_restores_last_good_or_partial_state() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.scn");
+        let m = Mixer::new().shared();
+        for (path, v) in [("/ch/01/mix/fader", 0.25), ("/fx/1/par/02", 0.75)] {
+            m.lock().unwrap().set_path(path, Value::F(v), Origin::Web);
+        }
+        save_state(&m, &p).unwrap();
+        let full = std::fs::read(&p).unwrap();
+        std::fs::write(p.with_extension("tmp"), &full[..full.len() / 3]).unwrap();
+
+        let m2 = Mixer::new().shared();
+        load_state(&m2, &p).unwrap().unwrap();
+        for (path, v) in [("/ch/01/mix/fader", 0.25), ("/fx/1/par/02", 0.75)] {
+            let got = m2.lock().unwrap().at(path).as_f32();
+            assert!((got - v).abs() < 0.002, "{path}: {got}");
+        }
+
+        // Cut short in the middle of a line: the lines before it still load, no error.
+        let cut = full.len() / 2;
+        std::fs::write(&p, &full[..cut]).unwrap();
+        let m3 = Mixer::new().shared();
+        let st = load_state(&m3, &p).unwrap().unwrap();
+        assert!(st.bad_tokens <= 8, "{st:?}");
+        let got = m3.lock().unwrap().at("/ch/01/mix/fader").as_f32();
+        assert!((got - 0.25).abs() < 0.002);
+    }
 }

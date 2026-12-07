@@ -25,7 +25,7 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | 8 | Web UI: all pages, config editor, scenes, logs, restart | done; live apply covers `media.bandwidth` only (rest by quick restart) |
 | 9 | FX: 8 slots, 8 returns, send and insert (bus, matrix, main) | done; channel inserts and most FX types open; parameter ranges to verify |
 | 10 | SQ mode: SQ MIDI protocol server, capture guide, mapping | partial: MixPad protocol (51326) and meters wait for captures |
-| 11 | Hardening | open |
+| 11 | Hardening: install script, release workflow, Proxmox guide, reconnect and power-loss tests | done (install script tested by dry run in CI only) |
 
 ## X32 mode (X32-Edit, Mixing Station)
 
@@ -240,17 +240,35 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 
 Secrets never go in the repo. On a Pi, put them in `/etc/x32rm/x32rm.env` (mode 0600). See [system/x32rm.env.example](system/x32rm.env.example).
 
-## Install (manual, until the Phase 11 install script)
+## Install
+
+Debian, Ubuntu or Raspberry Pi OS (Bookworm or newer), x86_64 or aarch64.
 
 ```sh
-sudo useradd --system --groups audio x32rm
-sudo install -m 755 target/release/x32rm /usr/local/bin/
-sudo install -d /etc/x32rm
-x32rm default-config | sudo tee /etc/x32rm/config.toml
-sudo install -m 600 system/x32rm.env.example /etc/x32rm/x32rm.env   # then set the password
-sudo install -m 644 system/x32rm.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now x32rm
+# Latest release (binary + install script):
+curl -fsSLO https://github.com/daviied/x32-remote-mixer/releases/latest/download/x32rm-linux-$(uname -m).tar.gz
+tar xzf x32rm-linux-$(uname -m).tar.gz
+sudo ./x32rm-linux-$(uname -m)/scripts/install.sh            # asks for the role and the secrets
+# From a checkout, building from source (needs Rust: https://rustup.rs):
+sudo scripts/install.sh --build
+# See every action first, change nothing:
+scripts/install.sh --dry-run --role site
 ```
+
+The script:
+- installs `libopus0` and `libasound2`, the binary (`/usr/local/bin/x32rm`), the user `x32rm` (group `audio`) and `x32rm.service`;
+- writes `/etc/x32rm/config.toml` (role, Dante backend on a Pi 5, real-time core) and `/etc/x32rm/x32rm.env` (secrets, mode 0600). Existing files are kept;
+- site role: CPU governor `performance` at boot, `limits.d` for real-time priority, WiFi power save off (NetworkManager), checks the kernel (PREEMPT_RT / `preempt=full`). Kernel arguments (`isolcpus`, `nohz_full`, `rcu_nocbs`) change only after a "yes" (or `--boot-config`); a backup of `cmdline.txt` is kept;
+- finds an installed dante-card and keeps x32rm off its core (x32rm core 2, dante-card core 3) and off its Dante name;
+- prints every change. Options: `--role`, `--build`, `--version vX.Y.Z`, `--yes`, `--boot-config`, `--dry-run`.
+
+After the install: set `web.bind` to the LAN or VPN address; remote role: `link.peer`, `link.x32`, `media.card_device`. Then `sudo systemctl restart x32rm`.
+
+Remote role on a Proxmox VM or LXC: [docs/proxmox.md](docs/proxmox.md).
+
+### Releases
+
+Push a tag `vX.Y.Z` that matches the workspace version. The release workflow tests and builds on Ubuntu 22.04 (x86_64 and aarch64, glibc 2.35) and publishes `x32rm-linux-<arch>.tar.gz` with a `.sha256` file.
 
 ## Web UI
 
