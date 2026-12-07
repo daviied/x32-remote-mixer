@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/daviied/x32-remote-mixer"
+publish = false
+rust-version = "1.87"
+
+[workspace.dependencies]
+x32osc = { path = "crates/x32osc" }
+model = { path = "crates/model" }
+proto = { path = "crates/proto" }
+dsp = { path = "crates/dsp" }
+audio = { path = "crates/audio" }
+engine = { path = "crates/engine" }
+sqproto = { path = "crates/sqproto" }
+bridge = { path = "crates/bridge" }
+media = { path = "crates/media" }
+web = { path = "crates/web" }
+
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+axum = "0.7"
+rtrb = "0.3"
+getrandom = "0.2"
+libc = "0.2"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1
+panic = "abort"
+
+[profile.bench]
+inherits = "release"

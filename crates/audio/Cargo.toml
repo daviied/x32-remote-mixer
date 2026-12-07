@@ -1,0 +1,20 @@
+[package]
+name = "audio"
+description = "AudioBackend trait and backends: sim (all platforms), dante and alsa (Linux, Phase 5)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+hound = "3.5"
+dsp.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

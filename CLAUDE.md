@@ -28,6 +28,7 @@ Full spec: [docs/SPEC.md](docs/SPEC.md). This file holds the working rules and t
 | Platform | Linux only (Pi 5 site; Pi 4 or x86 Proxmox VM remote). Windows: `sim` backend only, for X32-Edit tests |
 | Parameter model | X32 model. Site engine state is the source of truth |
 | Site I/O profile | Selectable: **40 in / 16 out (default)**, 32 in / 8 out, 32 in / 2 out (fallback if the Pi 5 cannot run 40/16) |
+| Solo output | Dedicated stereo Dante output pair for the solo bus (X32 monitor level/dim apply), added on top of each profile: 40/16+2, 32/8+2, 32/2+2. Solo L/R is also a source in the output routing map |
 | Remote X32 | X32 Compact (16 + 1 motor faders, X-USB card) |
 | VPN | Plain WireGuard. Server is at the user's house (already set up). Site and remote are both WireGuard clients. Open no ports |
 | Dante I/O | `dc-core` from `daviied/dante-card`, pinned to a commit. Merge the useful parts of `X-PI` and `Inferno_VSC` (both private, GPL-3.0) into dc-core first, as separate commits in dante-card. x32rm depends on dc-core only |

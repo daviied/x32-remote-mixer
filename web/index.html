@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14171c">
+<title>x32rm</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <span class="brand">x32rm</span>
+  <nav id="nav" hidden>
+    <a href="#status" class="active">Status</a>
+  </nav>
+  <button id="logout" class="link" hidden>Log out</button>
+</header>
+
+<main>
+  <section id="login" hidden>
+    <form id="login-form" class="card narrow">
+      <h1>Log in</h1>
+      <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Log in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <section id="status" hidden>
+    <div class="grid">
+      <div class="card">
+        <h2>System</h2>
+        <dl>
+          <dt>Role</dt><dd data-k="role"></dd>
+          <dt>Version</dt><dd data-k="version"></dd>
+          <dt>Uptime</dt><dd data-k="uptime"></dd>
+          <dt>CPU temp</dt><dd data-k="cpu_temp"></dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h2>Audio</h2>
+        <dl>
+          <dt>Backend</dt><dd data-k="audio.backend"></dd>
+          <dt>State</dt><dd data-k="audio.state"></dd>
+          <dt>Sample rate</dt><dd data-k="audio.rate"></dd>
+          <dt>Block</dt><dd data-k="audio.block"></dd>
+          <dt>I/O</dt><dd data-k="audio.io"></dd>
+          <dt>DSP load</dt><dd><meter id="load" min="0" max="100" low="30" high="60" optimum="10"></meter> <span data-k="audio.load"></span></dd>
+          <dt>Max block</dt><dd data-k="audio.max"></dd>
+          <dt>Xruns</dt><dd data-k="audio.xruns"></dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h2>Link</h2>
+        <dl>
+          <dt>State</dt><dd data-k="link.state"></dd>
+          <dt>Peer</dt><dd data-k="link.peer"></dd>
+          <dt>RTT</dt><dd data-k="link.rtt"></dd>
+          <dt>Loss</dt><dd data-k="link.loss"></dd>
+          <dt>Bitrate</dt><dd data-k="link.bitrate"></dd>
+          <dt>Bandwidth mode</dt><dd data-k="link.mode"></dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h2>Control</h2>
+        <dl>
+          <dt>Mode</dt><dd data-k="control.mode"></dd>
+          <dt>App clients</dt><dd data-k="control.clients"></dd>
+        </dl>
+      </div>
+    </div>
+    <p class="muted" id="updated"></p>
+  </section>
+</main>
+</body>
+</html>

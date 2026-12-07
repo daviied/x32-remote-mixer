@@ -1,0 +1,35 @@
+[Unit]
+Description=x32rm software X32 mixer
+Documentation=https://github.com/daviied/x32-remote-mixer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=x32rm
+Group=x32rm
+SupplementaryGroups=audio
+EnvironmentFile=-/etc/x32rm/x32rm.env
+ExecStart=/usr/local/bin/x32rm --config /etc/x32rm/config.toml run
+Restart=on-failure
+RestartSec=2
+StateDirectory=x32rm
+LogsDirectory=x32rm
+
+# Real-time audio
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+LimitNICE=-20
+
+# Hardening (audio and network access stay allowed)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/x32rm /etc/x32rm
+
+[Install]
+WantedBy=multi-user.target
