@@ -1,5 +1,6 @@
 [package]
 name = "x32osc"
+description = "X32 OSC codec, parameter tree, value scaling and node text format."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
