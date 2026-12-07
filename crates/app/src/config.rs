@@ -180,15 +180,49 @@ impl Default for UsbConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LinkConfig {
     /// "wireguard" (default) or "lan" (same-LAN testing, no VPN).
     pub transport: Transport,
-    /// Peer address, for example "10.8.0.3:7400". With "lan": an IP literal on a private network.
+    /// Site: control link listen address (TCP). Use the WireGuard or LAN address.
+    pub bind: String,
+    /// Remote: the site's link address, for example "10.8.0.2:7400". With "lan": an IP
+    /// literal on a private network.
     pub peer: String,
-    /// Pre-shared key. Better: set X32RM_LINK_PSK.
+    /// Pre-shared key, 16 characters or more. Better: set X32RM_LINK_PSK.
     pub psk: String,
+    /// Name shown to the other side.
+    pub name: String,
+    /// Remote: the real X32's OSC address, for example "192.168.1.50:10023".
+    pub x32: String,
+    /// Remote: paths that never sync. Empty = built-in list (routing, sources, headamps,
+    /// console-local status). `*` = one path segment, `**` (last) = the rest.
+    pub exclude: Vec<String>,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            transport: Transport::Wireguard,
+            bind: format!("0.0.0.0:{}", proto::DEFAULT_PORT),
+            peer: String::new(),
+            psk: String::new(),
+            name: "x32rm".into(),
+            x32: String::new(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
+impl LinkConfig {
+    pub fn exclude_list(&self) -> bridge::Exclude {
+        if self.exclude.is_empty() {
+            bridge::Exclude::default_list()
+        } else {
+            bridge::Exclude::new(&self.exclude)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -418,6 +452,38 @@ impl Config {
                 "audio.usb.inputs and audio.usb.outputs must be 1..=64"
             );
         }
+        let l = &self.link;
+        anyhow::ensure!(
+            l.psk.is_empty() || l.psk.len() >= 16,
+            "link.psk must have 16 characters or more"
+        );
+        let bind: SocketAddr = l
+            .bind
+            .parse()
+            .map_err(|_| anyhow::anyhow!("link.bind must be IP:port (got {:?})", l.bind))?;
+        if self.role == Role::Remote {
+            anyhow::ensure!(
+                !l.peer.is_empty(),
+                "role \"remote\" needs link.peer (site address)"
+            );
+            anyhow::ensure!(
+                !l.psk.is_empty(),
+                "role \"remote\" needs link.psk or X32RM_LINK_PSK"
+            );
+            l.x32.parse::<SocketAddr>().map_err(|_| {
+                anyhow::anyhow!(
+                    "role \"remote\" needs link.x32 as IP:port (got {:?})",
+                    l.x32
+                )
+            })?;
+        }
+        if l.transport == Transport::Lan && self.role == Role::Site {
+            anyhow::ensure!(
+                is_private(bind.ip()) && !bind.ip().is_unspecified(),
+                "link.transport = \"lan\" needs link.bind on a private LAN address (got {})",
+                bind.ip()
+            );
+        }
         if self.link.transport == Transport::Lan && !self.link.peer.is_empty() {
             let peer: SocketAddr = self.link.peer.parse().map_err(|_| {
                 anyhow::anyhow!(
@@ -460,7 +526,7 @@ mod tests {
     #[test]
     fn partial_file_uses_defaults() {
         let c = Config::parse(
-            "role = \"remote\"\n[audio]\nsample_rate = 96000\nio_profile = \"32x2\"\n",
+            "role = \"remote\"\n[audio]\nsample_rate = 96000\nio_profile = \"32x2\"\n[link]\npeer = \"10.8.0.2:7400\"\npsk = \"0123456789abcdef\"\nx32 = \"192.168.1.50:10023\"\n",
         )
         .unwrap();
         assert_eq!(c.role, Role::Remote);
@@ -493,25 +559,30 @@ mod tests {
 
     #[test]
     fn lan_transport_needs_private_peer() {
+        let remote = |t: &str, peer: &str| {
+            Config::parse(&format!(
+                "role = \"remote\"\n[link]\ntransport = \"{t}\"\npeer = \"{peer}\"\npsk = \"0123456789abcdef\"\nx32 = \"192.168.1.50:10023\""
+            ))
+        };
         for ok in [
             "192.168.1.20:7400",
             "10.0.0.5:7400",
             "[fd00::5]:7400",
             "127.0.0.1:7400",
         ] {
-            assert!(
-                Config::parse(&format!("[link]\ntransport = \"lan\"\npeer = \"{ok}\"")).is_ok(),
-                "{ok}"
-            );
+            assert!(remote("lan", ok).is_ok(), "{ok}");
         }
         for bad in ["8.8.8.8:7400", "example.com:7400", "[2001:db8::1]:7400"] {
-            assert!(
-                Config::parse(&format!("[link]\ntransport = \"lan\"\npeer = \"{bad}\"")).is_err(),
-                "{bad}"
-            );
+            assert!(remote("lan", bad).is_err(), "{bad}");
         }
         // WireGuard mode accepts host names (checked in Phase 6).
-        assert!(Config::parse("[link]\npeer = \"pi.home:7400\"").is_ok());
+        assert!(remote("wireguard", "pi.home:7400").is_ok());
+        // Site in LAN mode must listen on a private address, not on all interfaces.
+        assert!(Config::parse("[link]\ntransport = \"lan\"").is_err());
+        assert!(Config::parse("[link]\ntransport = \"lan\"\nbind = \"192.168.1.9:7400\"").is_ok());
+        // Remote needs the site, the key and the X32.
+        assert!(Config::parse("role = \"remote\"").is_err());
+        assert!(Config::parse("[link]\npsk = \"short\"").is_err());
     }
 
     #[test]

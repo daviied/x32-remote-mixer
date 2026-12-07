@@ -15,6 +15,9 @@ pub struct Status {
     pub stream: Option<Arc<StreamStats>>,
     pub audio_error: Option<String>,
     pub clients: Option<engine::x32server::ClientList>,
+    pub link: Arc<proto::LinkStats>,
+    /// Remote role only.
+    pub bridge: Option<Arc<bridge::BridgeStats>>,
 }
 
 fn cpu_temp_c() -> Option<f64> {
@@ -56,11 +59,27 @@ impl web::StatusSource for Status {
             "cpu_temp_c": cpu_temp_c(),
             "audio": audio,
             "link": {
-                "state": "down",
+                "state": if self.link.up.load(Relaxed) { "up" } else { "down" },
                 "transport": match self.cfg.link.transport { Transport::Wireguard => "wireguard", Transport::Lan => "lan" },
                 "peer": if self.cfg.link.peer.is_empty() { None } else { Some(&self.cfg.link.peer) },
-                "rtt_ms": null, "loss_pct": null, "bitrate_kbps": null, "bandwidth_mode": null,
+                "peer_name": self.link.peer.lock().unwrap().clone(),
+                "rtt_ms": self.link.rtt_us.load(Relaxed) as f64 / 1000.0,
+                "tx_bytes": self.link.tx_bytes.load(Relaxed),
+                "rx_bytes": self.link.rx_bytes.load(Relaxed),
+                "sessions": self.link.sessions.load(Relaxed),
+                "error": self.link.last_error.lock().unwrap().clone(),
+                "loss_pct": null, "bitrate_kbps": null, "bandwidth_mode": null,
             },
+            "x32": self.bridge.as_ref().map(|b| json!({
+                "address": self.cfg.link.x32,
+                "up": b.x32_up.load(Relaxed),
+                "info": b.x32_info.lock().unwrap().clone(),
+                "rx": b.x32_rx.load(Relaxed),
+                "tx": b.x32_tx.load(Relaxed),
+                "full_reads": b.full_reads.load(Relaxed),
+                "to_site": b.to_site.load(Relaxed),
+                "from_site": b.from_site.load(Relaxed),
+            })),
             "control": {
                 "mode": match self.cfg.control.mode { ControlMode::X32 => "x32", ControlMode::Sq => "sq", ControlMode::Off => "off" },
                 "clients": self.clients.as_ref().map(|c| c.0.lock().unwrap().clone()).unwrap_or_default(),

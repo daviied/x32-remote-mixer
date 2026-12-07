@@ -214,14 +214,27 @@ fn run(cfg: Config) -> anyhow::Result<()> {
 
     let mut site = match cfg.role {
         Role::Site => Some(site::Site::start(&cfg)?),
-        Role::Remote => {
-            log::info!("remote role: X32 control sync comes in Phase 6");
-            None
-        }
+        Role::Remote => None,
     };
+    let bridge_stats = Arc::new(bridge::BridgeStats::default());
     if let Some(s) = site.as_mut() {
         let _g = rt.enter();
         s.spawn(&cfg, sd_rx);
+    } else {
+        let l = &cfg.link;
+        let bc = bridge::BridgeConfig {
+            x32: l.x32.parse()?,
+            site: l.peer.clone(),
+            psk: l.psk.clone(),
+            name: l.name.clone(),
+            exclude: l.exclude_list(),
+        };
+        let st = bridge_stats.clone();
+        rt.spawn(async move {
+            if let Err(e) = bridge::run(bc, st, sd_rx).await {
+                log::error!("bridge: {e:#}");
+            }
+        });
     }
     let status = Arc::new(status::Status {
         started: Instant::now(),
@@ -230,6 +243,10 @@ fn run(cfg: Config) -> anyhow::Result<()> {
             .and_then(|s| s.stream.as_ref().map(|s| s.stats())),
         audio_error: site.as_ref().and_then(|s| s.audio_error.clone()),
         clients: site.as_ref().map(|s| s.clients.clone()),
+        link: site
+            .as_ref()
+            .map_or_else(|| bridge_stats.link.clone(), |s| s.link.clone()),
+        bridge: site.is_none().then(|| bridge_stats.clone()),
         cfg,
     });
 

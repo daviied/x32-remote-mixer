@@ -25,6 +25,8 @@ model.workspace = true
 x32osc.workspace = true
 rtrb.workspace = true
 web.workspace = true
+proto.workspace = true
+bridge.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

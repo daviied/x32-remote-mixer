@@ -7,6 +7,7 @@ pub mod bench;
 pub mod bind;
 pub mod graph;
 pub mod io;
+pub mod link;
 pub mod render;
 pub mod strip;
 pub mod x32server;

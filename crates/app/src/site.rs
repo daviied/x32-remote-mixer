@@ -24,6 +24,7 @@ pub struct Site {
     pub clients: ClientList,
     pub stream: Option<Box<dyn RunningStream>>,
     pub audio_error: Option<String>,
+    pub link: Arc<proto::LinkStats>,
     control: Option<Control>,
     state_path: PathBuf,
 }
@@ -111,6 +112,7 @@ impl Site {
             clients: ClientList::default(),
             stream,
             audio_error,
+            link: Arc::default(),
             control,
             state_path,
         })
@@ -132,6 +134,21 @@ impl Site {
             Duration::from_secs(2),
             Duration::from_secs(10),
         );
+        if cfg.link.psk.is_empty() {
+            log::warn!("link.psk is not set: the control link to a remote is off");
+        } else {
+            let lc = engine::link::SiteLinkConfig {
+                bind: cfg.link.bind.parse().expect("validated"),
+                psk: cfg.link.psk.clone(),
+                name: cfg.link.name.clone(),
+            };
+            let (m, st, sd) = (self.mixer.clone(), self.link.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                if let Err(e) = engine::link::run(lc, m, st, sd).await {
+                    log::error!("{e:#}");
+                }
+            });
+        }
         match cfg.control.mode {
             ControlMode::X32 => {
                 let x = &cfg.control.x32;

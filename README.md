@@ -18,7 +18,10 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | 1 | Workspace, CI, `sim` backend, `bench`, config, systemd unit, web UI Status page | done (CI file must be moved in place) |
 | 2 | `x32osc` OSC codec, parameter tree (8814 params), scaling, node text | done |
 | 3 | X32 mode: OSC server, state, scenes, persistence | done; X32-Edit test open |
-| 4â€“11 | DSP, Dante/USB, remote role, media, web UI, FX, SQ mode, hardening | open |
+| 4 | X32 DSP: strips, buses, matrices, main, solo, oscillator, worker threads, render tests | done; real-X32 curve check open |
+| 5 | `dante`, `usb`, `dante_usb` backends through dc-core | done (CI builds on Linux); Pi 5 test open |
+| 6 | Remote role: control link (site <-> remote) and X32 sync bridge | done; real X32 + WireGuard test open |
+| 7â€“11 | Media, web UI, FX, SQ mode, hardening | open |
 
 ## X32 mode (X32-Edit, Mixing Station)
 
@@ -39,16 +42,16 @@ Known gaps (Phase 3): FX parameters use raw 0..1 values (per-FX text tables come
 
 | Strip | Processing |
 |---|---|
-| Channel 1–32 | trim, polarity, delay (0.3–500 ms), HPF 12/18/24 dB/oct, gate (EXP2/3/4, GATE, DUCK) with key source and key filter, compressor/expander (peak/RMS, LIN/LOG, knee, makeup, mix, auto, pre/post EQ) with key source and filter, 4-band EQ (LCut, LShv, PEQ, VEQ, HShv, HCut), mute, fader, pan, LR, mono, 16 sends (tap IN/LC, <-EQ, EQ->, PRE, POST, GRP = POST) |
-| Aux 1–8 | trim, polarity, 4-band EQ, mute, fader, pan, LR, mono, 16 sends |
-| Bus 1–16 | compressor, 6-band EQ, mute, fader, LR + pan, mono, 6 matrix sends |
-| Matrix 1–6 | compressor, 6-band EQ, mute, fader |
+| Channel 1â€“32 | trim, polarity, delay (0.3â€“500 ms), HPF 12/18/24 dB/oct, gate (EXP2/3/4, GATE, DUCK) with key source and key filter, compressor/expander (peak/RMS, LIN/LOG, knee, makeup, mix, auto, pre/post EQ) with key source and filter, 4-band EQ (LCut, LShv, PEQ, VEQ, HShv, HCut), mute, fader, pan, LR, mono, 16 sends (tap IN/LC, <-EQ, EQ->, PRE, POST, GRP = POST) |
+| Aux 1â€“8 | trim, polarity, 4-band EQ, mute, fader, pan, LR, mono, 16 sends |
+| Bus 1â€“16 | compressor, 6-band EQ, mute, fader, LR + pan, mono, 6 matrix sends |
+| Matrix 1â€“6 | compressor, 6-band EQ, mute, fader |
 | Main LR, mono | compressor (linked stereo), 6-band EQ, mute, fader, balance, 6 matrix sends |
 
 - DCAs and mute groups fold into each strip. Bus link (pan on the odd send) and matrix link are applied to the sends.
 - Solo: PFL/AFL per `/config/solo/chmode` and `busmode`, DCA solo, X32 monitor source (OFF, LR, LR+C, AUX56, AUX78), level, dim, mute.
-- Oscillator: sine, pink, white; F1/F2; destinations bus 1–16, L, R, L+R, M/C, matrix 1–6.
-- Meters: input, gate and compressor gain reduction, bus, matrix, main, monitor (`/meters/0`–`/meters/3`).
+- Oscillator: sine, pink, white; F1/F2; destinations bus 1â€“16, L, R, L+R, M/C, matrix 1â€“6.
+- Meters: input, gate and compressor gain reduction, bus, matrix, main, monitor (`/meters/0`â€“`/meters/3`).
 - EQ and HPF are f64. Gain and dynamics are f32. All parameters ramp (10 ms gain, 20 ms EQ glide).
 - Threads: `audio.workers.threads` extra threads run groups of input strips; `audio.workers.cores` pins them. Buses, matrices and main run on the audio thread.
 
@@ -61,6 +64,31 @@ x32rm render --scene my.scn --profile 40x16 in.wav out.wav
 ```
 
 WAV channel N feeds input N. The output WAV holds all engine outputs (solo pair last). Use it to compare the engine with recordings from a real X32.
+
+## Remote role (Phase 6)
+
+The remote x32rm sits next to the real X32 Compact. The X32 is only a control surface: its audio is not used.
+
+- Control link: one TCP connection, remote to site, over WireGuard. HMAC-SHA256 on every frame, session key from the PSK and two random nonces, sequence numbers (no replay). Heartbeat 1 s; link down after 3 s.
+- Bridge: the remote talks OSC to the X32 (`/xremote`, `/node` reads) and keeps two copies of the state: the agreed mix state and what the X32 holds.
+- Changes go one way at a time, coalesced to 30 Hz per parameter. A value goes on only if it changes the other side's copy, so there are no echo loops.
+- Conflict policy:
+  - Remote (re)connect or X32 (re)appears: the engine wins. The site state is pushed to the X32.
+  - Scene recall on the X32: the X32 wins. The bridge reads the X32 again and sends its state to the engine. Site changes made during that read still win.
+  - Otherwise: the last change wins.
+- Exclude list: routing, sources and headamps stay local to each side.
+- Status: `/api/status` shows `link` (state, RTT, bytes) and, on the remote, `x32` (up, info, counters).
+
+Remote config example (`/etc/x32rm/config.toml`):
+
+```toml
+role = "remote"
+[link]
+peer = "10.8.0.2:7400"
+x32 = "192.168.1.50:10023"
+```
+
+Set `X32RM_LINK_PSK` in `/etc/x32rm/x32rm.env` on both machines (same value).
 
 ## I/O profiles
 
@@ -129,8 +157,13 @@ TOML. Run `x32rm default-config` for all keys. Main keys:
 | `control.mode` | `x32` | `x32`, `sq` (Phase 10), `off` |
 | `control.x32.bind` | `0.0.0.0:10023` | UDP address of the X32 OSC server |
 | `control.x32.name`, `.model`, `.firmware` | `x32rm`, `X32`, `4.06` | Discovery reply |
-| `link.transport` | `wireguard` | `wireguard` (normal) or `lan`: site and remote on one LAN, no VPN, for tests. `lan` accepts only private peer addresses. |
-| `link.peer`, `link.psk` | empty | Phase 6. Prefer `X32RM_LINK_PSK` for the key. |
+| `link.transport` | `wireguard` | `wireguard` (normal) or `lan`: site and remote on one LAN, no VPN, for tests. `lan` accepts only private addresses (site `link.bind`, remote `link.peer`). |
+| `link.psk` | empty | Pre-shared key, 16+ characters, the same on both sides. Prefer `X32RM_LINK_PSK`. Site: empty = link off. |
+| `link.bind` | `0.0.0.0:7400` | Site: TCP listen address. Use the WireGuard address (for example `10.8.0.2:7400`). Open no port on the router. |
+| `link.peer` | empty | Remote: the site address, for example `10.8.0.2:7400` |
+| `link.x32` | empty | Remote: the real X32, for example `192.168.1.50:10023` |
+| `link.exclude` | built-in list | Remote: paths that never sync (`*` = one segment, `**` = the rest). Default: channel sources, routing, headamps, outputs, `/-prefs`, `/-usb`, `/-stat`, `/-show`, `/-action`. |
+| `link.name` | `x32rm` | Name shown to the other side |
 
 Secrets never go in the repo. On a Pi, put them in `/etc/x32rm/x32rm.env` (mode 0600). See [system/x32rm.env.example](system/x32rm.env.example).
 
@@ -159,4 +192,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now x32rm
 | `web password is not set` | Set `X32RM_WEB_PASSWORD` (8+ characters). |
 | `web bind 0.0.0.0:8080: â€¦` | The port is in use, or the address is not on this machine. |
 | Status shows `backend Dante comes in Phase 5` | Use `audio.backend = "sim"` until Phase 5. |
+| Status `link.error`: `parameter tree differs` | Site and remote run different x32rm versions. Install the same version on both. |
+| `link.error`: MAC or hello errors | `X32RM_LINK_PSK` differs between site and remote. |
+| Remote: `x32.up` false | Check `link.x32` (IP and port 10023) and that the X32 is on the same LAN. |
 | `SCHED_FIFO â€¦: Operation not permitted` | The service needs `LimitRTPRIO` (in the unit file), or set `audio.rt.priority = 0`. |

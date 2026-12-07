@@ -16,6 +16,7 @@ dsp.workspace = true
 audio.workspace = true
 model.workspace = true
 x32osc.workspace = true
+proto.workspace = true
 hound = "3.5"
 
 [dev-dependencies]

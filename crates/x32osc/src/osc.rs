@@ -139,7 +139,12 @@ impl Message {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
-        if buf.first() != Some(&b'/') {
+        // OSC addresses start with '/'. The X32 also answers `/node` with the bare
+        // address "node", so a lowercase letter is accepted too.
+        if !buf
+            .first()
+            .is_some_and(|c| *c == b'/' || c.is_ascii_lowercase())
+        {
             return Err(DecodeError::NotOsc);
         }
         let mut i = 0;
@@ -229,7 +234,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_garbage() {
-        assert_eq!(Message::decode(b"xx"), Err(DecodeError::NotOsc));
+        assert_eq!(Message::decode(b"XX"), Err(DecodeError::NotOsc));
         assert_eq!(
             Message::decode(b"/a\0\0,f\0\0\0\0"),
             Err(DecodeError::Truncated)

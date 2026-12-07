@@ -35,6 +35,8 @@ rtrb = "0.3"
 getrandom = "0.2"
 libc = "0.2"
 tempfile = "3"
+hmac = "0.12"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 3
