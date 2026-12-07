@@ -64,6 +64,24 @@ pub enum Selection {
 }
 
 impl Selection {
+    pub fn code(self) -> u8 {
+        match self {
+            Selection::Low => 0,
+            Selection::Medium => 1,
+            Selection::High => 2,
+            Selection::Auto => 3,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Self {
+        match c {
+            0 => Selection::Low,
+            1 => Selection::Medium,
+            2 => Selection::High,
+            _ => Selection::Auto,
+        }
+    }
+
     pub fn fixed(self) -> Option<Mode> {
         match self {
             Selection::High => Some(Mode::High),

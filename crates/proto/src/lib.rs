@@ -30,6 +30,8 @@ pub struct MediaCtl {
     pub solo: Mutex<Vec<u8>>,
     /// Bandwidth mode code (`media::mode::Mode::code`), `MODE_UNKNOWN` before the first.
     pub mode: AtomicU8,
+    /// Site: selected mode (`media::mode::Selection::code`); the web UI can change it.
+    pub selection: AtomicU8,
 }
 
 pub const MODE_UNKNOWN: u8 = 255;
@@ -40,6 +42,7 @@ impl Default for MediaCtl {
             key: Mutex::new(None),
             solo: Mutex::new(Vec::new()),
             mode: AtomicU8::new(MODE_UNKNOWN),
+            selection: AtomicU8::new(3),
         }
     }
 }

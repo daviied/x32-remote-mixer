@@ -1,5 +1,5 @@
 // Caches the app shell. API calls always go to the network.
-const CACHE = "x32rm-v1";
+const CACHE = "x32rm-v2";
 const SHELL = ["/", "/app.js", "/style.css", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (e) => {

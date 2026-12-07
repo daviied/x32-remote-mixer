@@ -95,6 +95,7 @@ pub fn spawn(
     let rx_sock = sock.try_clone()?;
     let start = cfg.selection.fixed().unwrap_or(Mode::Medium);
     ctl.mode.store(start.code(), Relaxed);
+    ctl.selection.store(cfg.selection.code(), Relaxed);
     let sh = Arc::new(Shared {
         peer: Mutex::new(None),
         probe: Mutex::new(None),
@@ -175,8 +176,12 @@ fn recv_loop(
                     .store((r.loss_pct() * 100.0) as u64, Relaxed);
                 stats.jitter_us.store(r.jitter_us as u64, Relaxed);
                 stats.late.fetch_add(r.late as u64, Relaxed);
-                if let Some(m) = cfg.selection.fixed() {
-                    ctl.mode.store(m.code(), Relaxed);
+                // The selection can change at run time (web UI).
+                if let Some(m) = Selection::from_code(ctl.selection.load(Relaxed)).fixed() {
+                    if ctl.mode.swap(m.code(), Relaxed) != m.code() {
+                        stats.note(format!("manual: {}", m.as_str()));
+                    }
+                    auto.mode = m;
                     continue;
                 }
                 let s = Sample {

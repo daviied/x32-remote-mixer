@@ -413,6 +413,7 @@ pub fn default_path() -> PathBuf {
 }
 
 impl Config {
+    #[cfg(test)]
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let c: Config = toml::from_str(text)?;
         c.validate()?;
@@ -426,14 +427,20 @@ impl Config {
             None => (default_path(), false),
         };
         let mut c = match std::fs::read_to_string(&p) {
-            Ok(t) => Self::parse(&t).with_context(|| format!("config {}", p.display()))?,
+            Ok(t) => {
+                toml::from_str::<Config>(&t).with_context(|| format!("config {}", p.display()))?
+            }
             Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => {
                 log::warn!("no config at {}; using defaults", p.display());
                 Self::default()
             }
             Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
         };
+        // Secrets from the environment count for validation (a remote may get its key only
+        // from X32RM_LINK_PSK).
         c.apply_env();
+        c.validate()
+            .with_context(|| format!("config {}", p.display()))?;
         Ok((c, p))
     }
 

@@ -1,6 +1,8 @@
 //! x32rm: software X32 mixer. One binary, two roles (site, remote).
 
+mod api;
 mod config;
+mod logring;
 mod site;
 mod status;
 
@@ -85,7 +87,7 @@ fn parse_profile(s: &str) -> Result<IoProfile, String> {
 }
 
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let logs = logring::init();
     let cli = Cli::parse();
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::DefaultConfig => {
@@ -142,7 +144,7 @@ fn main() -> anyhow::Result<()> {
                 cfg.role.as_str(),
                 path.display()
             );
-            run(cfg)
+            run(cfg, path, logs)
         }
     }
 }
@@ -230,7 +232,7 @@ fn render(
     Ok(())
 }
 
-fn run(cfg: Config) -> anyhow::Result<()> {
+fn run(cfg: Config, path: PathBuf, logs: Arc<logring::LogRing>) -> anyhow::Result<()> {
     let web_cfg = web::WebConfig {
         bind: cfg.web.bind.clone(),
         password: cfg.web.password.clone(),
@@ -280,7 +282,16 @@ fn run(cfg: Config) -> anyhow::Result<()> {
             log::error!("media: {e:#}; control sync goes on without monitor audio");
         }
     }
+    let api = Arc::new(api::Api {
+        path,
+        running: cfg.clone(),
+        saved: std::sync::Mutex::new(cfg.clone()),
+        logs,
+        scenes: site.as_ref().map(|s| (s.lib.clone(), s.mixer.clone())),
+        media_ctl: site.as_ref().map(|s| s.media_ctl.clone()),
+    });
     let status = Arc::new(status::Status {
+        api,
         started: Instant::now(),
         stream: site
             .as_ref()

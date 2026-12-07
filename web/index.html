@@ -15,10 +15,22 @@
 <header>
   <span class="brand">x32rm</span>
   <nav id="nav" hidden>
-    <a href="#status" class="active">Status</a>
+    <a href="#status">Status</a>
+    <a href="#audio">Audio</a>
+    <a href="#control">Control</a>
+    <a href="#link">Link</a>
+    <a href="#media">Media</a>
+    <a href="#remote">Remote</a>
+    <a href="#scenes">Scenes</a>
+    <a href="#logs">Logs</a>
   </nav>
   <button id="logout" class="link" hidden>Log out</button>
 </header>
+
+<div id="banner" class="banner" hidden>
+  <span id="banner-text"></span>
+  <button id="restart">Restart now</button>
+</div>
 
 <main>
   <section id="login" hidden>
@@ -66,7 +78,17 @@
           <dt>Loss</dt><dd data-k="link.loss"></dd>
           <dt>Bitrate</dt><dd data-k="link.bitrate"></dd>
           <dt>Bandwidth mode</dt><dd data-k="link.mode"></dd>
+          <dt>Error</dt><dd data-k="link.error"></dd>
         </dl>
+      </div>
+      <div class="card">
+        <h2>Media</h2>
+        <dl id="media-dl"></dl>
+        <details><summary class="muted">Auto decisions</summary><pre id="media-log" class="log small"></pre></details>
+      </div>
+      <div class="card" id="x32-card" hidden>
+        <h2>X32</h2>
+        <dl id="x32-dl"></dl>
       </div>
       <div class="card">
         <h2>Control</h2>
@@ -77,6 +99,32 @@
       </div>
     </div>
     <p class="muted" id="updated"></p>
+  </section>
+
+  <section id="audio" hidden><form class="cfg" data-sections="role audio state_dir"></form></section>
+  <section id="control" hidden><form class="cfg" data-sections="control web"></form></section>
+  <section id="link" hidden><form class="cfg" data-sections="link"></form></section>
+  <section id="media" hidden><form class="cfg" data-sections="media"></form></section>
+  <section id="remote" hidden>
+    <p class="muted">Remote role: the real X32, the X-USB card and what does not sync. The same keys are on the Link and Media pages.</p>
+    <form class="cfg" data-keys="link.x32 link.exclude media.card_device media.card_channels media.card_rate media.program_channels"></form>
+  </section>
+
+  <section id="scenes" hidden>
+    <div class="card">
+      <h2>Scenes</h2>
+      <p class="muted">Scene files use the X32 .scn text format. Load applies a scene to the engine (the remote X32 follows).</p>
+      <table class="scenes"><thead><tr><th>#</th><th>Name</th><th>Note</th><th></th></tr></thead><tbody id="scene-rows"></tbody></table>
+      <input type="file" id="scene-file" accept=".scn,text/plain" hidden>
+      <p class="error" id="scene-error" role="alert"></p>
+    </div>
+  </section>
+
+  <section id="logs" hidden>
+    <div class="card">
+      <h2>Logs</h2>
+      <pre id="log-lines" class="log"></pre>
+    </div>
   </section>
 </main>
 </body>

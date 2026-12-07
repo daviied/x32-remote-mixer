@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::config::{Backend, ClockSource, Config, ControlMode, Transport};
 
 pub struct Status {
+    pub api: Arc<crate::api::Api>,
     pub started: Instant,
     pub cfg: Config,
     pub stream: Option<Arc<StreamStats>>,
@@ -32,6 +33,38 @@ fn cpu_temp_c() -> Option<f64> {
 }
 
 impl web::StatusSource for Status {
+    fn config(&self) -> Option<Value> {
+        Some(self.api.config())
+    }
+
+    fn set_config(&self, v: Value) -> Result<Value, String> {
+        self.api.set_config(v)
+    }
+
+    fn scenes(&self) -> Option<Value> {
+        self.api.scenes()
+    }
+
+    fn scene_cmd(&self, cmd: &str, n: usize, name: &str, note: &str) -> Result<(), String> {
+        self.api.scene_cmd(cmd, n, name, note)
+    }
+
+    fn scene_file(&self, n: usize) -> Option<Vec<u8>> {
+        self.api.scene_file(n)
+    }
+
+    fn scene_import(&self, n: usize, b: &[u8]) -> Result<(), String> {
+        self.api.scene_import(n, b)
+    }
+
+    fn logs(&self) -> Vec<String> {
+        self.api.logs.lines()
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        self.api.restart()
+    }
+
     fn status(&self) -> Value {
         let a = &self.cfg.audio;
         let site = self.cfg.role == crate::config::Role::Site;

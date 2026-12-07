@@ -88,6 +88,7 @@ async fn status_needs_login() {
         .oneshot(
             Request::post("/api/logout")
                 .header(header::COOKIE, &cookie)
+                .header(crate::CSRF_HEADER, "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -135,4 +136,103 @@ async fn static_files_and_headers() {
             .starts_with(mime));
         assert_eq!(r.headers()["x-frame-options"], "DENY");
     }
+}
+
+async fn session_cookie(app: &axum::Router) -> String {
+    let r = app
+        .clone()
+        .oneshot(login_req("test-password"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let c = r
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    c.split(';').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn mutating_calls_need_the_csrf_header() {
+    let app = app();
+    let cookie = session_cookie(&app).await;
+    let req = |h: bool| {
+        let mut b = Request::post("/api/restart").header(header::COOKIE, &cookie);
+        if h {
+            b = b.header(crate::CSRF_HEADER, "1");
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(req(false)).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    // With the header it reaches the backend (which has no restart: 400).
+    assert_eq!(
+        app.clone().oneshot(req(true)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    // GET needs no header; config is "not available" in this fixture.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/config")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/logs")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let b = r.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b[..], br#"{"lines":[]}"#);
+    // Without a session: 401 before the CSRF check.
+    let r = app
+        .clone()
+        .oneshot(Request::post("/api/restart").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn scene_routes_check_their_input() {
+    let app = app();
+    let cookie = session_cookie(&app).await;
+    let post = |uri: &str| {
+        Request::post(uri)
+            .header(header::COOKIE, &cookie)
+            .header(crate::CSRF_HEADER, "1")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(post("/api/scenes/100/load"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(post("/api/scenes/3/explode"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 }

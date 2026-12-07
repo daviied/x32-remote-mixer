@@ -22,6 +22,11 @@ curl -fs -b "$tmp/jar" "http://127.0.0.1:$port/api/status" | tee "$tmp/status.js
 echo
 grep -q '"running":true' "$tmp/status.json"
 grep -q '"outputs":18' "$tmp/status.json"
+curl -fs -b "$tmp/jar" "http://127.0.0.1:$port/api/config" | grep -q '"pending_restart":\[\]'
+curl -fs -b "$tmp/jar" "http://127.0.0.1:$port/api/logs" | grep -q 'web UI on'
+curl -fs -b "$tmp/jar" "http://127.0.0.1:$port/api/scenes" | grep -q '"n":99'
+# Mutating calls without the CSRF header are refused.
+test "$(curl -s -o /dev/null -w '%{http_code}' -b "$tmp/jar" -X POST "http://127.0.0.1:$port/api/restart")" = 403
 kill -TERM "$pid"
 wait "$pid"
 echo "smoke test OK"

@@ -22,7 +22,8 @@ Control data and monitor streams go between the roles over WireGuard (or directl
 | 5 | `dante`, `usb`, `dante_usb` backends through dc-core | done (CI builds on Linux); Pi 5 test open |
 | 6 | Remote role: control link (site <-> remote) and X32 sync bridge | done; real X32 + WireGuard test open |
 | 7 | Monitor media: Opus streams, meter proxy, jitter buffer, bandwidth modes + Auto | code done, loopback-tested; real-link and `tc netem` tests open |
-| 8–11 | Web UI, FX, SQ mode, hardening | open |
+| 8 | Web UI: all pages, config editor, scenes, logs, restart | done; live apply covers `media.bandwidth` only (rest by quick restart) |
+| 9–11 | FX, SQ mode, hardening | open |
 
 ## X32 mode (X32-Edit, Mixing Station)
 
@@ -227,6 +228,10 @@ sudo systemctl daemon-reload && sudo systemctl enable --now x32rm
 - Served by `x32rm` from files embedded in the binary.
 - Password login. Session cookie (12 h). 5 failed logins from one address lock it for 15 min.
 - Installable (PWA) when you open it through an HTTPS reverse proxy. The proxy must set `X-Forwarded-Proto: https`, so the cookie gets the `Secure` flag.
+- Pages: **Status** (system, audio, link, media, X32, control), **Audio**, **Control** (also web), **Link**, **Media** (bandwidth mode and the mode table), **Remote** (X32 address, exclude list, X-USB card), **Scenes** (load, save, delete, download and upload `.scn`), **Logs** (last 500 lines).
+- Config pages edit the config file (`-c` path) and validate before they save. `media.bandwidth` applies at once. Other changes apply at the next start: the page shows them in a banner with **Restart now** (the process exits with code 75 and systemd starts it again, about 2–3 s without audio). Changing `role` or `audio.sample_rate` asks for confirmation first.
+- Secrets: the browser never gets the PSK or password (it sees `********`). Leave `********` to keep the stored value. A secret set by environment variable stays out of the file.
+- Mutating API calls need the header `x-x32rm: 1` (CSRF guard; the session cookie is also `SameSite=Strict`).
 
 ## Troubleshooting
 
