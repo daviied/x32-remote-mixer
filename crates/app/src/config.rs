@@ -114,6 +114,14 @@ pub struct AudioConfig {
     pub rt: RtConfig,
     /// Extra DSP threads for the input strips: threads, cores, priority.
     pub workers: engine::Workers,
+    /// Dante device (backends dante, dante_usb).
+    pub dante: audio::hw::DanteSettings,
+    /// Engine input -> device channel: "dante:N", "usb:N" or "off". Empty = default
+    /// (inputs 1..N of the main device).
+    pub input_patch: Vec<String>,
+    /// Engine output -> device channels, "+" between several: "dante:3+usb:3". Empty = default
+    /// (outputs 1..M of the main device; with dante_usb also USB 1..M).
+    pub output_patch: Vec<String>,
     pub sim: SimConfig,
 }
 
@@ -157,6 +165,8 @@ pub struct UsbConfig {
     pub device: String,
     pub inputs: usize,
     pub outputs: usize,
+    /// ALSA periods in the device buffer.
+    pub periods: u32,
 }
 
 impl Default for UsbConfig {
@@ -165,6 +175,7 @@ impl Default for UsbConfig {
             device: "hw:XUSB".into(),
             inputs: 32,
             outputs: 32,
+            periods: 3,
         }
     }
 }
@@ -206,6 +217,61 @@ impl Default for Config {
     }
 }
 
+impl AudioConfig {
+    /// Input and output patch for the hardware backends (defaults filled in).
+    pub fn patch(&self) -> anyhow::Result<(Vec<audio::hw::Port>, Vec<Vec<audio::hw::Port>>)> {
+        use audio::hw::{HwBackend, Mode, Port};
+        let mode = match self.backend {
+            Backend::Usb => Mode::Usb,
+            Backend::DanteUsb => Mode::DanteUsb,
+            _ => Mode::Dante,
+        };
+        let (n_in, n_out) = (self.io_profile.inputs(), self.io_profile.outputs());
+        let (mut ins, mut outs) = HwBackend::default_patch(mode, n_in, n_out, self.usb.outputs);
+        anyhow::ensure!(
+            self.input_patch.len() <= n_in,
+            "audio.input_patch has more than {n_in} entries"
+        );
+        anyhow::ensure!(
+            self.output_patch.len() <= n_out,
+            "audio.output_patch has more than {n_out} entries"
+        );
+        for (i, s) in self.input_patch.iter().enumerate() {
+            ins[i] = s
+                .parse::<Port>()
+                .map_err(|e| anyhow::anyhow!("audio.input_patch[{}]: {e}", i + 1))?;
+        }
+        for (o, s) in self.output_patch.iter().enumerate() {
+            outs[o] = s
+                .split('+')
+                .map(|p| p.parse::<Port>())
+                .collect::<Result<_, _>>()
+                .map_err(|e| anyhow::anyhow!("audio.output_patch[{}]: {e}", o + 1))?;
+        }
+        let usb_used = ins
+            .iter()
+            .chain(outs.iter().flatten())
+            .any(|p| matches!(p, Port::Usb(_)));
+        let dante_used = ins
+            .iter()
+            .chain(outs.iter().flatten())
+            .any(|p| matches!(p, Port::Dante(_)));
+        anyhow::ensure!(
+            !usb_used
+                || matches!(
+                    self.backend,
+                    Backend::Usb | Backend::DanteUsb | Backend::Sim
+                ),
+            "the patch names usb channels, but audio.backend has no USB device"
+        );
+        anyhow::ensure!(
+            !dante_used || self.backend != Backend::Usb,
+            "the patch names dante channels, but audio.backend = \"usb\""
+        );
+        Ok((ins, outs))
+    }
+}
+
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
@@ -217,6 +283,9 @@ impl Default for AudioConfig {
             io_profile: IoProfile::default(),
             rt: RtConfig::default(),
             workers: engine::Workers::default(),
+            dante: audio::hw::DanteSettings::default(),
+            input_patch: Vec::new(),
+            output_patch: Vec::new(),
             sim: SimConfig::default(),
         }
     }
@@ -324,6 +393,11 @@ impl Config {
         anyhow::ensure!(
             a.rt.core.is_none() || !a.workers.cores.contains(&a.rt.core.unwrap()),
             "audio.workers.cores must not include audio.rt.core"
+        );
+        a.patch()?;
+        anyhow::ensure!(
+            a.dante.process_id != 0 && a.dante.process_id != 2,
+            "audio.dante.process_id 0 and 2 are taken (dante-card, inferno-vsc)"
         );
         if let Some(core) = a.rt.core {
             anyhow::ensure!(core < 256, "audio.rt.core out of range");
@@ -438,6 +512,46 @@ mod tests {
         }
         // WireGuard mode accepts host names (checked in Phase 6).
         assert!(Config::parse("[link]\npeer = \"pi.home:7400\"").is_ok());
+    }
+
+    #[test]
+    fn patch_defaults_and_overrides() {
+        let c = Config::parse(
+            "[audio]
+backend = \"dante_usb\"
+input_patch = [\"usb:5\", \"off\"]
+output_patch = [\"dante:2+usb:9\"]",
+        )
+        .unwrap();
+        let (i, o) = c.audio.patch().unwrap();
+        use audio::hw::Port;
+        assert_eq!(i[0], Port::Usb(4));
+        assert_eq!(i[1], Port::Off);
+        assert_eq!(i[2], Port::Dante(2));
+        assert_eq!(o[0], vec![Port::Dante(1), Port::Usb(8)]);
+        assert_eq!(o[1], vec![Port::Dante(1), Port::Usb(1)]);
+        assert!(Config::parse(
+            "[audio]
+backend = \"usb\"
+input_patch = [\"dante:1\"]"
+        )
+        .is_err());
+        assert!(Config::parse(
+            "[audio]
+backend = \"dante\"
+input_patch = [\"usb:1\"]"
+        )
+        .is_err());
+        assert!(Config::parse(
+            "[audio]
+input_patch = [\"adat:1\"]"
+        )
+        .is_err());
+        assert!(Config::parse(
+            "[audio.dante]
+process_id = 2"
+        )
+        .is_err());
     }
 
     #[test]

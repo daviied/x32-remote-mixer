@@ -15,7 +15,7 @@ use model::{persist, Mixer, Shared};
 use rtrb::Producer;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::config::{Backend, Config, ControlMode};
+use crate::config::{Backend, ClockSource, Config, ControlMode};
 
 pub struct Site {
     pub mixer: Shared,
@@ -39,10 +39,25 @@ fn start_audio(cfg: &Config) -> anyhow::Result<(Box<dyn RunningStream>, Control)
     let backend: Box<dyn AudioBackend> = match a.backend {
         Backend::Sim => Box::new(audio::sim::SimBackend { sim: a.sim.clone() }),
         Backend::Dante | Backend::Usb | Backend::DanteUsb => {
-            anyhow::bail!(
-                "backend \"{}\" comes in Phase 5; use \"sim\"",
-                a.backend.as_str()
-            )
+            use audio::hw::{HwBackend, Mode, UsbSettings};
+            let (inputs, outputs) = a.patch()?;
+            Box::new(HwBackend {
+                mode: match a.backend {
+                    Backend::Usb => Mode::Usb,
+                    Backend::DanteUsb => Mode::DanteUsb,
+                    _ => Mode::Dante,
+                },
+                dante: a.dante.clone(),
+                usb: UsbSettings {
+                    device: a.usb.device.clone(),
+                    inputs: a.usb.inputs,
+                    outputs: a.usb.outputs,
+                    periods: a.usb.periods,
+                },
+                usb_clock: a.clock == ClockSource::Usb,
+                inputs,
+                outputs,
+            })
         }
     };
     let (graph, control) =

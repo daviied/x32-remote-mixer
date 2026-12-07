@@ -1,6 +1,6 @@
 [package]
 name = "audio"
-description = "AudioBackend trait and backends: sim (all platforms), dante and alsa (Linux, Phase 5)."
+description = "AudioBackend trait and backends: sim (all platforms), dante, usb and dante_usb (Linux)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,9 @@ dsp.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+alsa = "0.12"
+# Dante (Inferno) and ALSA building blocks, pinned. Branch x32rm-dc-core of dante-card.
+dc-core = { git = "https://github.com/daviied/dante-card", rev = "4c4179c2b8ebd1ab467d874ea36167aa28ad4a1e" }
 
 [dev-dependencies]
 tempfile.workspace = true

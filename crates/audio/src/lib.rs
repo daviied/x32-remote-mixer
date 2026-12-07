@@ -4,6 +4,7 @@
 //! `data[c * frames .. (c + 1) * frames]`. No allocation per block.
 
 pub mod buffer;
+pub mod hw;
 pub mod rt;
 pub mod sim;
 pub mod stats;
